@@ -1,6 +1,6 @@
 # Jio Landline VoIP Desktop App (Rust + Slint)
 
-A native Windows desktop softphone application replicating the behavior of Reliance Jio's official JioJoin/JioCall and `arnab8820/jf-landline`. Built with a **Rust** backend and **Slint GUI**.
+A native Windows desktop softphone application replicating the behavior of `arnab8820/jf-landline`. Built with a **Rust** backend and **Slint GUI**.
 
 ---
 

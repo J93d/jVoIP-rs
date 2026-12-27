@@ -1,0 +1,887 @@
+//! main.rs — Jio Landline VoIP Desktop App (Rust + Slint)
+//! Bridges the Slint GUI with the async Tokio backend.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod config;
+mod crypto;
+mod provisioner;
+mod rtp_audio;
+mod sip_client;
+
+use std::sync::{Arc, Mutex};
+
+use anyhow::Result;
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use tokio::sync::mpsc;
+
+use config::{load_config, save_config, SipConfig, CONFIG_FILE};
+use provisioner::{
+    check_router_status, provision_zero_otp, trigger_otp, verify_otp, OtpSession, OtpTriggerResult,
+};
+use rtp_audio::{list_audio_devices, AudioSelection, DEFAULT_DEVICE_LABEL};
+use sip_client::{SipClient, SipEvent, SipState};
+
+slint::include_modules!();
+
+// ─── Shared app state ─────────────────────────────────────────────────────────
+
+struct AppState {
+    sip_client: Option<Arc<SipClient>>,
+    config: Option<SipConfig>,
+    otp_session: Option<OtpSession>,
+    audio_selection: Arc<Mutex<AudioSelection>>,
+}
+
+// ─── Main ─────────────────────────────────────────────────────────────────────
+
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let thread = std::thread::current();
+        let thread_name = thread.name().unwrap_or("unnamed");
+        let bt = std::backtrace::Backtrace::capture();
+        let msg = format!(
+            "[PANIC ts={} thread={}] {}\nbacktrace:\n{}\n\n",
+            ts, thread_name, info, bt
+        );
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("crash.log")
+        {
+            use std::io::Write;
+            let _ = f.write_all(msg.as_bytes());
+        }
+        eprintln!("{}", msg);
+        default_hook(info);
+    }));
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    install_panic_hook();
+
+    #[cfg(debug_assertions)]
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+
+    // ── Create the Tokio runtime on a background thread ───────────────────
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()?;
+    let rt = Arc::new(rt);
+
+    // ── Load saved config ─────────────────────────────────────────────────
+    let initial_config = load_config(CONFIG_FILE);
+
+    // ── Create the Slint window ───────────────────────────────────────────
+    let ui = AppWindow::new()?;
+    let ui_weak = ui.as_weak();
+
+    // ── Populate UI from saved config if available ────────────────────────
+    if let Some(ref cfg) = initial_config {
+        ui.set_has_config(true);
+        ui.set_landline_number(cfg.display_number().into());
+        ui.set_router_ip(cfg.router_ip.as_str().into());
+        append_log(&ui, &format!("[+] Loaded config for {}", cfg.display_number()));
+    }
+
+    // ── Shared state ─────────────────────────────────────────────────────
+    let audio_selection = Arc::new(Mutex::new(AudioSelection::default()));
+    let state = Arc::new(Mutex::new(AppState {
+        sip_client: None,
+        config: initial_config,
+        otp_session: None,
+        audio_selection: Arc::clone(&audio_selection),
+    }));
+
+    // ── Populate initial audio devices (default + Bluetooth/wired) ───────
+    populate_audio_devices(&ui, &audio_selection);
+
+    // ── SIP event channel ─────────────────────────────────────────────────
+    let (sip_event_tx, mut sip_event_rx) = mpsc::unbounded_channel::<SipEvent>();
+
+    // ── SIP event → UI bridge (runs in a Tokio task, posts to Slint) ─────
+    {
+        let ui_weak2 = ui_weak.clone();
+        rt.spawn(async move {
+            while let Some(event) = sip_event_rx.recv().await {
+                let ui_weak3 = ui_weak2.clone();
+                match event {
+                    SipEvent::Log(msg) => {
+                        slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = ui_weak3.upgrade() {
+                                append_log(&ui, &msg);
+                            }
+                        }).ok();
+                    }
+                    SipEvent::StateChanged(state) => {
+                        let code: i32 = match state {
+                            SipState::Offline     => 0,
+                            SipState::Registering => 1,
+                            SipState::Online      => 2,
+                            SipState::InCall      => 3,
+                            SipState::Ringing     => 4,
+                        };
+                        slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = ui_weak3.upgrade() {
+                                ui.set_sip_state(code);
+                                if code == 0 {
+                                    ui.set_provision_state(0);
+                                    ui.set_incoming_caller("".into());
+                                }
+                                ui.set_busy(false);
+                            }
+                        }).ok();
+                    }
+                    SipEvent::IncomingCall { from, .. } => {
+                        let msg = format!("[~] Incoming call from: {}", from);
+                        let caller = from.clone();
+                        slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = ui_weak3.upgrade() {
+                                append_log(&ui, &msg);
+                                ui.set_incoming_caller(caller.as_str().into());
+                                ui.set_sip_state(4);
+                            }
+                        }).ok();
+                    }
+                    SipEvent::CallConnected => {
+                        slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = ui_weak3.upgrade() {
+                                append_log(&ui, "[+] Call connected!");
+                                ui.set_incoming_caller("".into());
+                                ui.set_sip_state(3);
+                            }
+                        }).ok();
+                    }
+                    SipEvent::CallEnded => {
+                        slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = ui_weak3.upgrade() {
+                                append_log(&ui, "[*] Call ended.");
+                                ui.set_incoming_caller("".into());
+                                if ui.get_sip_state() != 0 {
+                                    ui.set_sip_state(2);
+                                }
+                                ui.set_dial_number("".into());
+                            }
+                        }).ok();
+                    }
+                    SipEvent::Error(msg) => {
+                        let err = format!("[-] Error: {}", msg);
+                        slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = ui_weak3.upgrade() {
+                                append_log(&ui, &err);
+                            }
+                        }).ok();
+                    }
+                }
+            }
+        });
+    }
+
+    // ── Callback: Auto-Provision (Zero-OTP) ───────────────────────────────
+    {
+        let rt2 = Arc::clone(&rt);
+        let state2 = Arc::clone(&state);
+        let ui_weak2 = ui_weak.clone();
+        ui.on_provision_zero_otp(move |router_ip| {
+            let router_ip = router_ip.to_string();
+            let ui_w = ui_weak2.clone();
+            let state3 = Arc::clone(&state2);
+
+            if let Some(ui) = ui_w.upgrade() {
+                ui.set_busy(true);
+                ui.set_router_check_state(0);
+                ui.set_provision_state(1);
+                log_both(&ui, &format!("[*] Auto-provisioning from {}…", router_ip));
+            }
+
+            let ui_w2 = ui_w.clone();
+            rt2.spawn(async move {
+                let progress_ui = ui_w2.clone();
+                let result = provision_zero_otp(
+                    &router_ip,
+                    move |msg| {
+                        log::info!("{}", msg);
+                        let uw = progress_ui.clone();
+                        slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = uw.upgrade() {
+                                append_log(&ui, &msg);
+                            }
+                        }).ok();
+                    },
+                ).await;
+
+                let uw = ui_w.clone();
+                match result {
+                    Ok(cfg) => {
+                        let display = cfg.display_number().to_string();
+                        if let Err(e) = save_config(&cfg, CONFIG_FILE) {
+                            let err = format!("[-] Save config failed: {}", e);
+                            log::error!("{}", err);
+                            slint::invoke_from_event_loop(move || {
+                                if let Some(ui) = uw.upgrade() {
+                                    append_log(&ui, &err);
+                                    ui.set_provision_state(5);
+                                    ui.set_busy(false);
+                                }
+                            }).ok();
+                        } else {
+                            {
+                                let mut s = state3.lock().unwrap();
+                                s.config = Some(cfg);
+                                s.otp_session = None;
+                            }
+                            log::info!("[+] Credentials saved!");
+                            slint::invoke_from_event_loop(move || {
+                                if let Some(ui) = uw.upgrade() {
+                                    ui.set_has_config(true);
+                                    ui.set_provision_state(4);
+                                    ui.set_otp_visible(false);
+                                    ui.set_landline_number(display.as_str().into());
+                                    append_log(&ui, "[+] Credentials saved!");
+                                    ui.set_busy(false);
+                                }
+                            }).ok();
+                        }
+                    }
+                    Err(e) => {
+                        let err = format!("[-] Provisioning failed: {}", e);
+                        log::error!("{}", err);
+                        slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = uw.upgrade() {
+                                append_log(&ui, &err);
+                                ui.set_provision_state(5);
+                                ui.set_busy(false);
+                            }
+                        }).ok();
+                    }
+                }
+            });
+        });
+    }
+
+    // ── Callback: Request OTP trigger ─────────────────────────────────────
+    {
+        let rt2 = Arc::clone(&rt);
+        let state2 = Arc::clone(&state);
+        let ui_weak2 = ui_weak.clone();
+        ui.on_request_otp(move |router_ip| {
+            let router_ip = router_ip.to_string();
+            let ui_w = ui_weak2.clone();
+            let state3 = Arc::clone(&state2);
+            state3.lock().unwrap().otp_session = None;
+            if let Some(ui) = ui_w.upgrade() {
+                ui.set_busy(true);
+                ui.set_router_check_state(0);
+                ui.set_provision_state(2);
+                ui.set_otp_value("".into());
+                log_both(&ui, "[*] Requesting OTP SMS…");
+            }
+            let ui_w2 = ui_w.clone();
+            rt2.spawn(async move {
+                let progress_ui = ui_w2.clone();
+                let result = trigger_otp(&router_ip, move |msg| {
+                    log::info!("{}", msg);
+                    let uw = progress_ui.clone();
+                    slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = uw.upgrade() { append_log(&ui, &msg); }
+                    }).ok();
+                }).await;
+                match result {
+                    Ok(OtpTriggerResult::OtpSent(session)) => {
+                        state3.lock().unwrap().otp_session = Some(session);
+                        slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = ui_w2.upgrade() {
+                                ui.set_otp_visible(true);
+                                ui.set_provision_state(3);
+                                ui.set_busy(false);
+                            }
+                        }).ok();
+                    }
+                    Ok(OtpTriggerResult::AlreadyProvisioned(cfg)) => {
+                        let display = cfg.display_number().to_string();
+                        if let Err(e) = save_config(&cfg, CONFIG_FILE) {
+                            let err = format!("[-] Save config failed: {}", e);
+                            log::error!("{}", err);
+                            slint::invoke_from_event_loop(move || {
+                                if let Some(ui) = ui_w2.upgrade() {
+                                    append_log(&ui, &err);
+                                    ui.set_provision_state(5);
+                                    ui.set_busy(false);
+                                }
+                            }).ok();
+                        } else {
+                            state3.lock().unwrap().config = Some(cfg);
+                            log::info!("[+] Credentials saved!");
+                            slint::invoke_from_event_loop(move || {
+                                if let Some(ui) = ui_w2.upgrade() {
+                                    ui.set_has_config(true);
+                                    ui.set_provision_state(4);
+                                    ui.set_otp_visible(false);
+                                    ui.set_landline_number(display.as_str().into());
+                                    append_log(&ui, "[+] Credentials saved!");
+                                    ui.set_busy(false);
+                                }
+                            }).ok();
+                        }
+                    }
+                    Err(e) => {
+                        let err = format!("[-] OTP request failed: {}", e);
+                        log::error!("{}", err);
+                        slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = ui_w2.upgrade() {
+                                append_log(&ui, &err);
+                                ui.set_provision_state(5);
+                                ui.set_otp_visible(false);
+                                ui.set_busy(false);
+                            }
+                        }).ok();
+                    }
+                }
+            });
+        });
+    }
+
+    // ── Callback: Provision with OTP ──────────────────────────────────────
+    {
+        let rt2 = Arc::clone(&rt);
+        let state2 = Arc::clone(&state);
+        let ui_weak2 = ui_weak.clone();
+        ui.on_provision_with_otp(move |router_ip, otp| {
+            let router_ip = router_ip.to_string();
+            let otp_str = otp.to_string();
+            let ui_w = ui_weak2.clone();
+            let state3 = Arc::clone(&state2);
+
+            let session_opt = state3.lock().unwrap().otp_session.clone();
+            let Some(session) = session_opt else {
+                if let Some(ui) = ui_w.upgrade() {
+                    log_both(&ui, "[-] No active OTP session cookie. Click 'SMS OTP' first.");
+                    ui.set_provision_state(5);
+                    ui.set_busy(false);
+                }
+                return;
+            };
+            if session.router_ip != router_ip {
+                if let Some(ui) = ui_w.upgrade() {
+                    log_both(&ui, "[-] Router IP changed since OTP request. Click 'SMS OTP' again.");
+                    ui.set_provision_state(5);
+                    ui.set_busy(false);
+                }
+                return;
+            }
+            if otp_str.trim().is_empty() {
+                if let Some(ui) = ui_w.upgrade() {
+                    log_both(&ui, "[-] OTP cannot be empty.");
+                    ui.set_busy(false);
+                }
+                return;
+            }
+
+            if let Some(ui) = ui_w.upgrade() {
+                ui.set_busy(true);
+                ui.set_router_check_state(0);
+                ui.set_provision_state(1);
+                log_both(&ui, &format!("[*] Submitting OTP {}…", otp_str.trim()));
+            }
+
+            let ui_w2 = ui_w.clone();
+            rt2.spawn(async move {
+                let progress_ui = ui_w2.clone();
+                let result = verify_otp(
+                    &session,
+                    &otp_str,
+                    move |msg| {
+                        log::info!("{}", msg);
+                        let uw = progress_ui.clone();
+                        slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = uw.upgrade() { append_log(&ui, &msg); }
+                        }).ok();
+                    },
+                ).await;
+
+                let uw = ui_w.clone();
+                match result {
+                    Ok(cfg) => {
+                        let display = cfg.display_number().to_string();
+                        if let Err(e) = save_config(&cfg, CONFIG_FILE) {
+                            let err = format!("[-] Save config failed: {}", e);
+                            log::error!("{}", err);
+                            slint::invoke_from_event_loop(move || {
+                                if let Some(ui) = uw.upgrade() {
+                                    append_log(&ui, &err);
+                                    ui.set_provision_state(5);
+                                    ui.set_busy(false);
+                                }
+                            }).ok();
+                        } else {
+                            {
+                                let mut s = state3.lock().unwrap();
+                                s.config = Some(cfg);
+                                s.otp_session = None;
+                            }
+                            log::info!("[+] OTP provisioning success!");
+                            slint::invoke_from_event_loop(move || {
+                                if let Some(ui) = uw.upgrade() {
+                                    ui.set_has_config(true);
+                                    ui.set_provision_state(4);
+                                    ui.set_otp_visible(false);
+                                    ui.set_otp_value("".into());
+                                    ui.set_landline_number(display.as_str().into());
+                                    append_log(&ui, "[+] OTP provisioning success!");
+                                    ui.set_busy(false);
+                                }
+                            }).ok();
+                        }
+                    }
+                    Err(e) => {
+                        let err = format!("[-] OTP provisioning failed: {}", e);
+                        log::error!("{}", err);
+                        slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = uw.upgrade() {
+                                append_log(&ui, &err);
+                                ui.set_provision_state(5);
+                                ui.set_busy(false);
+                            }
+                        }).ok();
+                    }
+                }
+            });
+        });
+    }
+
+    // ── Callback: Check Router ─────────────────────────────────────────────
+    {
+        let rt2 = Arc::clone(&rt);
+        let ui_weak2 = ui_weak.clone();
+        ui.on_check_router(move |router_ip| {
+            let router_ip = router_ip.to_string();
+            let ui_w = ui_weak2.clone();
+            if let Some(ui) = ui_w.upgrade() {
+                ui.set_busy(true);
+                ui.set_router_check_state(1);
+                log_both(&ui, &format!("[*] Checking router {}…", router_ip));
+            }
+            rt2.spawn(async move {
+                match check_router_status(&router_ip).await {
+                    Ok(val) => {
+                        let pretty = serde_json::to_string_pretty(&val)
+                            .unwrap_or_else(|_| val.to_string());
+                        let msg = format!("[+] Router:\n{}", pretty);
+                        log::info!("{}", msg);
+                        slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = ui_w.upgrade() {
+                                ui.set_router_check_state(2);
+                                ui.set_busy(false);
+                                append_log(&ui, &msg);
+                            }
+                        }).ok();
+                    }
+                    Err(e) => {
+                        let msg = format!("[-] Router unreachable: {}", e);
+                        log::error!("{}", msg);
+                        slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = ui_w.upgrade() {
+                                ui.set_router_check_state(3);
+                                ui.set_busy(false);
+                                append_log(&ui, &msg);
+                            }
+                        }).ok();
+                    }
+                }
+            });
+        });
+    }
+
+    // ── Callback: Connect SIP ─────────────────────────────────────────────
+    {
+        let rt2 = Arc::clone(&rt);
+        let state2 = Arc::clone(&state);
+        let ui_weak2 = ui_weak.clone();
+        let sip_event_tx2 = sip_event_tx.clone();
+        ui.on_connect_sip(move || {
+            let cfg_opt = state2.lock().unwrap().config.clone();
+            let ui_w = ui_weak2.clone();
+            let state3 = Arc::clone(&state2);
+            let tx = sip_event_tx2.clone();
+
+            match cfg_opt {
+                None => {
+                    if let Some(ui) = ui_w.upgrade() {
+                        append_log(&ui, "[-] No credentials. Please provision first.");
+                    }
+                }
+                Some(cfg) => {
+                    if let Some(old_client) = state2.lock().unwrap().sip_client.take() {
+                        old_client.stop_silent();
+                    }
+                    if let Some(ui) = ui_w.upgrade() {
+                        ui.set_busy(true);
+                        append_log(&ui, "[*] Connecting SIP…");
+                    }
+                    let audio_sel = Arc::clone(&state2.lock().unwrap().audio_selection);
+                    rt2.spawn(async move {
+                        let mut client = SipClient::new(cfg, tx, audio_sel);
+                        match client.start().await {
+                            Ok(()) => {
+                                state3.lock().unwrap().sip_client = Some(Arc::new(client));
+                            }
+                            Err(e) => {
+                                let err = format!("[-] SIP start failed: {}", e);
+                                log::error!("{}", err);
+                                slint::invoke_from_event_loop(move || {
+                                    if let Some(ui) = ui_w.upgrade() {
+                                        append_log(&ui, &err);
+                                        ui.set_sip_state(0);
+                                        ui.set_provision_state(0);
+                                        ui.set_busy(false);
+                                    }
+                                }).ok();
+                            }
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    // ── Callback: Disconnect SIP ──────────────────────────────────────────
+    {
+        let state2 = Arc::clone(&state);
+        let ui_weak2 = ui_weak.clone();
+        ui.on_disconnect_sip(move || {
+            let client_opt = state2.lock().unwrap().sip_client.take();
+            if let Some(client) = client_opt {
+                client.stop();
+            }
+            if let Some(ui) = ui_weak2.upgrade() {
+                ui.set_sip_state(0);
+                ui.set_provision_state(0);
+                ui.set_router_check_state(0);
+                append_log(&ui, "[*] SIP disconnected.");
+            }
+        });
+    }
+
+    // ── Callback: Dial ────────────────────────────────────────────────────
+    {
+        let rt2 = Arc::clone(&rt);
+        let state2 = Arc::clone(&state);
+        let ui_weak2 = ui_weak.clone();
+        ui.on_dial(move |number| {
+            let number = number.to_string();
+            let ui_w = ui_weak2.clone();
+            let client_opt = state2.lock().unwrap().sip_client.clone();
+            let Some(client) = client_opt else {
+                if let Some(ui) = ui_w.upgrade() {
+                    append_log(&ui, "[-] Not connected to SIP.");
+                    ui.set_sip_state(0);
+                }
+                return;
+            };
+            if let Some(ui) = ui_w.upgrade() {
+                append_log(&ui, &format!("[>] Dialling {}…", number));
+                ui.set_sip_state(3);
+            }
+            let ui_w2 = ui_w.clone();
+            rt2.spawn(async move {
+                if let Err(e) = client.call(&number).await {
+                    let err = format!("[-] Call failed: {}", e);
+                    slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = ui_w2.upgrade() {
+                            append_log(&ui, &err);
+                            ui.set_sip_state(2);
+                        }
+                    }).ok();
+                }
+            });
+        });
+    }
+
+    // ── Callback: Hangup ──────────────────────────────────────────────────
+    {
+        let rt2 = Arc::clone(&rt);
+        let state2 = Arc::clone(&state);
+        let ui_weak2 = ui_weak.clone();
+        ui.on_hangup(move || {
+            let client_opt = state2.lock().unwrap().sip_client.clone();
+            if let Some(ui) = ui_weak2.upgrade() {
+                append_log(&ui, "[*] Hanging up…");
+                ui.set_incoming_caller("".into());
+                ui.set_sip_state(2);
+                ui.set_dial_number("".into());
+            }
+            if let Some(client) = client_opt {
+                rt2.spawn(async move {
+                    let _ = client.hangup().await;
+                });
+            }
+        });
+    }
+
+    // ── Callback: Answer incoming call ────────────────────────────────────
+    {
+        let rt2 = Arc::clone(&rt);
+        let state2 = Arc::clone(&state);
+        let ui_weak2 = ui_weak.clone();
+        ui.on_answer(move || {
+            let client_opt = state2.lock().unwrap().sip_client.clone();
+            let ui_w = ui_weak2.clone();
+            if let Some(ui) = ui_w.upgrade() {
+                append_log(&ui, "[+] Answering incoming call…");
+            }
+            if let Some(client) = client_opt {
+                rt2.spawn(async move {
+                    if let Err(e) = client.answer().await {
+                        let err = format!("[-] Answer failed: {}", e);
+                        log::error!("{}", err);
+                        slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = ui_w.upgrade() {
+                                append_log(&ui, &err);
+                                ui.set_incoming_caller("".into());
+                                ui.set_sip_state(2);
+                            }
+                        }).ok();
+                    }
+                });
+            }
+        });
+    }
+
+    // ── Callback: Reject incoming call ────────────────────────────────────
+    {
+        let rt2 = Arc::clone(&rt);
+        let state2 = Arc::clone(&state);
+        let ui_weak2 = ui_weak.clone();
+        ui.on_reject(move || {
+            let client_opt = state2.lock().unwrap().sip_client.clone();
+            let ui_w = ui_weak2.clone();
+            if let Some(ui) = ui_w.upgrade() {
+                append_log(&ui, "[*] Declining incoming call…");
+                ui.set_incoming_caller("".into());
+                ui.set_sip_state(2);
+            }
+            if let Some(client) = client_opt {
+                rt2.spawn(async move {
+                    if let Err(e) = client.reject().await {
+                        let err = format!("[-] Decline failed: {}", e);
+                        log::error!("{}", err);
+                        slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = ui_w.upgrade() {
+                                append_log(&ui, &err);
+                            }
+                        }).ok();
+                    }
+                });
+            }
+        });
+    }
+
+    // ── Callback: Digit pressed ───────────────────────────────────────────
+    {
+        let ui_weak2 = ui_weak.clone();
+        ui.on_digit_pressed(move |digit| {
+            if let Some(ui) = ui_weak2.upgrade() {
+                let mut current = ui.get_dial_number().to_string();
+                current.push_str(&digit);
+                ui.set_dial_number(current.as_str().into());
+            }
+        });
+    }
+
+    // ── Callback: Backspace ───────────────────────────────────────────────
+    {
+        let ui_weak2 = ui_weak.clone();
+        ui.on_backspace(move || {
+            if let Some(ui) = ui_weak2.upgrade() {
+                let mut s = ui.get_dial_number().to_string();
+                s.pop();
+                ui.set_dial_number(s.as_str().into());
+            }
+        });
+    }
+
+    // ── Callback: Clear dial ──────────────────────────────────────────────
+    {
+        let ui_weak2 = ui_weak.clone();
+        ui.on_clear_dial(move || {
+            if let Some(ui) = ui_weak2.upgrade() {
+                ui.set_dial_number("".into());
+            }
+        });
+    }
+
+    // ── Callback: Refresh audio devices ──────────────────────────────────
+    {
+        let state2 = Arc::clone(&state);
+        let ui_weak2 = ui_weak.clone();
+        ui.on_refresh_audio_devices(move || {
+            let audio_sel = Arc::clone(&state2.lock().unwrap().audio_selection);
+            if let Some(ui) = ui_weak2.upgrade() {
+                populate_audio_devices(&ui, &audio_sel);
+                append_log(&ui, "[AUDIO] Refreshed system audio devices.");
+            }
+        });
+    }
+
+    // ── Callback: Select microphone ──────────────────────────────────────
+    {
+        let state2 = Arc::clone(&state);
+        let ui_weak2 = ui_weak.clone();
+        ui.on_select_mic(move |name| {
+            let name_str = name.to_string();
+            let chosen = if name_str == DEFAULT_DEVICE_LABEL || name_str.trim().is_empty() {
+                None
+            } else {
+                Some(name_str.clone())
+            };
+            let (client_opt, new_sel) = {
+                let s = state2.lock().unwrap();
+                let mut sel = s.audio_selection.lock().unwrap();
+                sel.input_device = chosen;
+                (s.sip_client.clone(), sel.clone())
+            };
+            if let Some(client) = client_opt {
+                client.update_audio_selection(new_sel);
+            }
+            if let Some(ui) = ui_weak2.upgrade() {
+                log_both(&ui, &format!("[AUDIO] Mic set to: {}", name_str));
+            }
+        });
+    }
+
+    // ── Callback: Select speaker ─────────────────────────────────────────
+    {
+        let state2 = Arc::clone(&state);
+        let ui_weak2 = ui_weak.clone();
+        ui.on_select_speaker(move |name| {
+            let name_str = name.to_string();
+            let chosen = if name_str == DEFAULT_DEVICE_LABEL || name_str.trim().is_empty() {
+                None
+            } else {
+                Some(name_str.clone())
+            };
+            let (client_opt, new_sel) = {
+                let s = state2.lock().unwrap();
+                let mut sel = s.audio_selection.lock().unwrap();
+                sel.output_device = chosen;
+                (s.sip_client.clone(), sel.clone())
+            };
+            if let Some(client) = client_opt {
+                client.update_audio_selection(new_sel);
+            }
+            if let Some(ui) = ui_weak2.upgrade() {
+                log_both(&ui, &format!("[AUDIO] Speaker set to: {}", name_str));
+            }
+        });
+    }
+
+    // ── Callback: Toggle microphone mute ─────────────────────────────────
+    {
+        let state2 = Arc::clone(&state);
+        let ui_weak2 = ui_weak.clone();
+        ui.on_toggle_mute(move || {
+            let (client_opt, muted) = {
+                let s = state2.lock().unwrap();
+                let mut sel = s.audio_selection.lock().unwrap();
+                sel.muted = !sel.muted;
+                (s.sip_client.clone(), sel.muted)
+            };
+            if let Some(client) = client_opt {
+                client.set_muted(muted);
+            }
+            if let Some(ui) = ui_weak2.upgrade() {
+                ui.set_mic_muted(muted);
+                append_log(&ui, if muted { "[AUDIO] Mic muted." } else { "[AUDIO] Mic unmuted." });
+            }
+        });
+    }
+
+    // ── Run Slint event loop (blocking) ───────────────────────────────────
+    ui.run()?;
+
+    // ── Cleanup on close ──────────────────────────────────────────────────
+    if let Ok(mut s) = state.lock() {
+        if let Some(client) = s.sip_client.take() {
+            client.stop();
+        }
+    }
+
+    Ok(())
+}
+
+// ─── Helper: append a line to the log text property ─────────────────────────
+
+fn populate_audio_devices(ui: &AppWindow, audio_selection: &Arc<Mutex<AudioSelection>>) {
+    let devs = list_audio_devices();
+    let mut mics: Vec<SharedString> = vec![DEFAULT_DEVICE_LABEL.into()];
+    for name in &devs.inputs {
+        mics.push(name.as_str().into());
+    }
+    let mut spks: Vec<SharedString> = vec![DEFAULT_DEVICE_LABEL.into()];
+    for name in &devs.outputs {
+        spks.push(name.as_str().into());
+    }
+
+    let (selected_mic, selected_spk) = {
+        let mut sel = audio_selection.lock().unwrap();
+        let mic_label = match sel.input_device.as_deref() {
+            Some(n) if devs.inputs.iter().any(|d| d == n) => n.to_string(),
+            _ => {
+                sel.input_device = None;
+                DEFAULT_DEVICE_LABEL.to_string()
+            }
+        };
+        let spk_label = match sel.output_device.as_deref() {
+            Some(n) if devs.outputs.iter().any(|d| d == n) => n.to_string(),
+            _ => {
+                sel.output_device = None;
+                DEFAULT_DEVICE_LABEL.to_string()
+            }
+        };
+        (mic_label, spk_label)
+    };
+
+    ui.set_mic_devices(ModelRc::new(VecModel::from(mics)));
+    ui.set_speaker_devices(ModelRc::new(VecModel::from(spks)));
+    ui.set_selected_mic(selected_mic.as_str().into());
+    ui.set_selected_speaker(selected_spk.as_str().into());
+    append_log(
+        ui,
+        &format!(
+            "[AUDIO] Found {} mic(s), {} speaker(s).",
+            devs.inputs.len(),
+            devs.outputs.len()
+        ),
+    );
+}
+
+fn log_both(ui: &AppWindow, msg: &str) {
+    if msg.starts_with("[-]") {
+        log::error!("{}", msg);
+    } else {
+        log::info!("{}", msg);
+    }
+    append_log(ui, msg);
+}
+
+fn append_log(ui: &AppWindow, msg: &str) {
+    let mut log = ui.get_log_text().to_string();
+    log.push_str(msg);
+    log.push('\n');
+    // Keep last ~4000 bytes without slicing inside a multi-byte UTF-8 character
+    if log.len() > 4000 {
+        let trim_at = log.ceil_char_boundary(log.len() - 4000);
+        if let Some(newline) = log[trim_at..].find('\n') {
+            log = log[trim_at + newline + 1..].to_string();
+        } else {
+            log = log[trim_at..].to_string();
+        }
+    }
+    ui.set_log_text(log.as_str().into());
+}

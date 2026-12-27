@@ -1,0 +1,694 @@
+import { Button, VerticalBox, HorizontalBox, LineEdit, ScrollView, ComboBox } from "std-widgets.slint";
+
+// ─── Colour palette ─────────────────────────────────────────────────────────
+global Theme {
+    out property <color> bg:           #1a1a2e;
+    out property <color> surface:      #16213e;
+    out property <color> accent:       #0f3460;
+    out property <color> highlight:    #e94560;
+    out property <color> text-primary: #eaeaea;
+    out property <color> text-muted:   #888888;
+    out property <color> ok-green:     #4caf50;
+    out property <color> info-blue:    #4fc3f7;
+    out property <color> warn-yellow:  #ff9800;
+    out property <color> err-red:      #f44336;
+    out property <color> digit-bg:     #0f3460;
+    out property <color> digit-hover:  #e94560;
+}
+
+// ─── Status indicator dot ────────────────────────────────────────────────────
+component StatusDot inherits Rectangle {
+    in property <color> dot-color: Theme.err-red;
+    width: 10px;
+    height: 10px;
+    border-radius: 5px;
+    background: dot-color;
+    animate background { duration: 300ms; easing: ease-in-out; }
+}
+
+// ─── Dialpad digit button ─────────────────────────────────────────────────────
+component DigitButton inherits Rectangle {
+    in property <string> digit;
+    in property <string> sub-label: "";
+    in property <bool>   enabled: true;
+    callback clicked(string);
+
+    min-width: 60px;
+    min-height: 44px;
+    border-radius: 8px;
+    background: touch.has-hover && root.enabled ? Theme.digit-hover : Theme.digit-bg;
+    animate background { duration: 150ms; }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(root.digit); }
+    }
+
+    VerticalLayout {
+        alignment: center;
+        spacing: 1px;
+        Text {
+            text: root.digit;
+            color: root.enabled ? Theme.text-primary : Theme.text-muted;
+            font-size: 18px;
+            font-weight: 700;
+            horizontal-alignment: center;
+        }
+        if root.sub-label != "" : Text {
+            text: root.sub-label;
+            color: Theme.text-muted;
+            font-size: 9px;
+            horizontal-alignment: center;
+        }
+    }
+}
+
+// ─── Log area ─────────────────────────────────────────────────────────────────
+component LogArea inherits Rectangle {
+    in property <string> log-text: "";
+    min-height: 140px;
+    preferred-height: 180px;
+    background: #0d1117;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Theme.accent;
+    clip: true;
+
+    sv := ScrollView {
+        width: parent.width;
+        height: parent.height;
+        content-width: self.visible-width;
+        content-height: log-content.preferred-height;
+
+        log-content := VerticalLayout {
+            x: 0;
+            y: 0;
+            width: sv.visible-width;
+            padding: 8px;
+            Text {
+                text: root.log-text;
+                color: #39ff14;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    changed log-text => {
+        if (sv.content-height > sv.visible-height) {
+            sv.content-y = sv.visible-height - sv.content-height;
+        }
+    }
+}
+
+// ─── Main window ─────────────────────────────────────────────────────────────
+export component AppWindow inherits Window {
+    title: "Jio Landline VoIP";
+    icon: @image-url("../assets/icon.png");
+    min-width: 480px;
+    preferred-width: 520px;
+    min-height: 600px;
+    preferred-height: 680px;
+    background: Theme.bg;
+
+    // ── Exposed state properties ──────────────────────────────────────────
+    in-out property <string> router-ip:        "192.168.29.1";
+    in-out property <string> otp-value:        "";
+    in-out property <string> dial-number:      "";
+    in-out property <string> landline-number:  "Not Provisioned";
+    in-out property <string> incoming-caller:  "";
+    in-out property <string> log-text:         "Welcome! Start by auto-provisioning credentials.\n";
+    // 0=offline, 1=registering, 2=online, 3=in-call, 4=ringing (incoming)
+    in-out property <int>    sip-state:        0;
+    // 0=idle, 1=checking, 2=reachable, 3=unreachable
+    in-out property <int>    router-check-state: 0;
+    // 0=idle, 1=provisioning, 2=requesting-otp, 3=otp-sent, 4=provisioned, 5=failed
+    in-out property <int>    provision-state:    0;
+    in-out property <bool>   otp-visible:      false;
+    in-out property <bool>   has-config:       false;
+    in-out property <bool>   busy:             false;
+    in-out property <[string]> mic-devices:      ["System Default"];
+    in-out property <[string]> speaker-devices:  ["System Default"];
+    in-out property <string> selected-mic:     "System Default";
+    in-out property <string> selected-speaker: "System Default";
+    in-out property <bool>   mic-muted:        false;
+
+    // ── Callbacks ─────────────────────────────────────────────────────────
+    callback provision-zero-otp(string);
+    callback request-otp(string);
+    callback provision-with-otp(string, string);
+    callback check-router(string);
+    callback connect-sip();
+    callback disconnect-sip();
+    callback dial(string);
+    callback hangup();
+    callback answer();
+    callback reject();
+    callback digit-pressed(string);
+    callback backspace();
+    callback clear-dial();
+    callback refresh-audio-devices();
+    callback select-mic(string);
+    callback select-speaker(string);
+    callback toggle-mute();
+
+    // ── Computed helpers ──────────────────────────────────────────────────
+    property <color> status-color:
+        root.sip-state == 4          ? Theme.warn-yellow :
+        root.sip-state == 3          ? Theme.highlight :
+        root.sip-state == 2          ? Theme.ok-green :
+        root.sip-state == 1          ? Theme.warn-yellow :
+        root.provision-state == 1    ? Theme.warn-yellow :
+        root.provision-state == 2    ? Theme.warn-yellow :
+        root.router-check-state == 1 ? Theme.warn-yellow :
+        root.router-check-state == 2 ? Theme.ok-green :
+        root.router-check-state == 3 ? Theme.err-red :
+        root.provision-state == 3    ? Theme.warn-yellow :
+        root.provision-state == 5    ? Theme.err-red :
+        root.provision-state == 4    ? Theme.info-blue :
+                                       Theme.err-red;
+
+    property <string> status-label:
+        root.sip-state == 4          ? "Ringing..." :
+        root.sip-state == 3          ? "In Call" :
+        root.sip-state == 2          ? "Online" :
+        root.sip-state == 1          ? "Registering..." :
+        root.provision-state == 1    ? "Provisioning..." :
+        root.provision-state == 2    ? "Requesting OTP..." :
+        root.router-check-state == 1 ? "Checking..." :
+        root.router-check-state == 2 ? "Reachable" :
+        root.router-check-state == 3 ? "Unreachable" :
+        root.provision-state == 3    ? "OTP Sent" :
+        root.provision-state == 5    ? "Prov. Failed" :
+        root.provision-state == 4    ? "Provisioned" :
+                                       "Offline";
+
+    // ── Root scrollable layout ────────────────────────────────────────────
+    app-sv := ScrollView {
+        width: root.width;
+        height: root.height;
+        content-width: self.visible-width;
+        content-height: max(self.visible-height, app-content.preferred-height);
+
+        app-content := VerticalBox {
+            x: 0;
+            y: 0;
+            width: app-sv.visible-width;
+            padding: 16px;
+            spacing: 10px;
+
+        // ── Title bar ────────────────────────────────────────────────────
+        HorizontalBox {
+            spacing: 10px;
+            alignment: start;
+
+            Rectangle {
+                width: 36px; height: 36px;
+                border-radius: 18px;
+                background: Theme.highlight;
+                Text {
+                    text: "☎";
+                    font-size: 18px;
+                    color: white;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                Text {
+                    text: "Jio Landline VoIP";
+                    color: Theme.text-primary;
+                    font-size: 18px;
+                    font-weight: 700;
+                }
+                Text {
+                    text: "JioFiber / AirFiber Desktop Softphone";
+                    color: Theme.text-muted;
+                    font-size: 11px;
+                }
+            }
+
+            Rectangle { horizontal-stretch: 1; }
+
+            // Status pill
+            VerticalLayout {
+                alignment: center;
+
+                Rectangle {
+                    border-radius: self.height / 2;
+                    background: Theme.accent;
+
+                    HorizontalLayout {
+                        padding-top: 6px;
+                        padding-bottom: 6px;
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        spacing: 7px;
+                        alignment: center;
+                        VerticalLayout {
+                            alignment: center;
+                            StatusDot { dot-color: root.status-color; }
+                        }
+                        Text {
+                            text: root.status-label;
+                            color: root.status-color;
+                            font-size: 12px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Landline number display
+        Rectangle {
+            background: Theme.surface;
+            border-radius: 8px;
+            HorizontalBox {
+                padding-top: 8px;
+                padding-bottom: 8px;
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 8px;
+                Text { text: "Landline:"; color: Theme.text-muted; font-size: 13px; }
+                Text {
+                    text: root.landline-number;
+                    color: Theme.text-primary;
+                    font-size: 14px;
+                    font-weight: 600;
+                }
+            }
+        }
+
+        // ── Provisioning panel ───────────────────────────────────────────
+        Rectangle {
+            background: Theme.surface;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.accent;
+
+            VerticalBox {
+                padding: 12px;
+                spacing: 8px;
+
+                Text {
+                    text: "PROVISIONING";
+                    color: Theme.text-muted;
+                    font-size: 11px;
+                    font-weight: 700;
+                }
+
+                HorizontalBox {
+                    spacing: 8px;
+                    Text {
+                        text: "Router IP";
+                        color: Theme.text-muted;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        min-width: 68px;
+                    }
+                    LineEdit {
+                        text <=> root.router-ip;
+                        placeholder-text: "192.168.29.1";
+                        enabled: !root.busy;
+                        horizontal-stretch: 1;
+                        edited => {
+                            root.router-check-state = 0;
+                            if (root.provision-state == 3 || root.provision-state == 4 || root.provision-state == 5) {
+                                root.provision-state = 0;
+                            }
+                        }
+                    }
+                    Button {
+                        text: root.router-check-state == 1 ? "Checking..." : "Check";
+                        enabled: !root.busy;
+                        clicked => { root.check-router(root.router-ip); }
+                    }
+                }
+
+                HorizontalBox {
+                    spacing: 8px;
+                    Button {
+                        text: "Auto-Provision (Zero-OTP)";
+                        primary: true;
+                        enabled: !root.busy;
+                        horizontal-stretch: 1;
+                        clicked => { root.provision-zero-otp(root.router-ip); }
+                    }
+                    Button {
+                        text: "SMS OTP";
+                        enabled: !root.busy;
+                        clicked => {
+                            root.request-otp(root.router-ip);
+                        }
+                    }
+                }
+
+                if root.otp-visible : HorizontalBox {
+                    spacing: 8px;
+                    Text {
+                        text: "OTP";
+                        color: Theme.text-muted;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        min-width: 68px;
+                    }
+                    LineEdit {
+                        text <=> root.otp-value;
+                        placeholder-text: "Enter OTP...";
+                        enabled: !root.busy;
+                        horizontal-stretch: 1;
+                        accepted => {
+                            if (!root.busy && root.otp-value != "") {
+                                root.provision-with-otp(root.router-ip, root.otp-value);
+                            }
+                        }
+                    }
+                    Button {
+                        text: "Submit OTP";
+                        primary: true;
+                        enabled: !root.busy && root.otp-value != "";
+                        clicked => {
+                            root.provision-with-otp(root.router-ip, root.otp-value);
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── SIP Connect/Disconnect ───────────────────────────────────────
+        HorizontalBox {
+            spacing: 8px;
+            Button {
+                text: root.sip-state == 0 ? "Connect" : "Disconnect";
+                primary: root.sip-state == 0;
+                enabled: root.has-config && !root.busy;
+                horizontal-stretch: 1;
+                clicked => {
+                    if (root.sip-state == 0) {
+                        root.connect-sip();
+                    } else {
+                        root.disconnect-sip();
+                    }
+                }
+            }
+        }
+
+        // ── Audio devices panel ──────────────────────────────────────────
+        Rectangle {
+            background: Theme.surface;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.accent;
+
+            VerticalBox {
+                padding: 12px;
+                spacing: 8px;
+
+                HorizontalBox {
+                    padding: 0px;
+                    spacing: 8px;
+                    Text {
+                        text: "AUDIO";
+                        color: Theme.text-muted;
+                        font-size: 11px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Button {
+                        text: root.mic-muted ? "Unmute" : "Mute";
+                        clicked => { root.toggle-mute(); }
+                    }
+                    Button {
+                        text: "Refresh";
+                        clicked => { root.refresh-audio-devices(); }
+                    }
+                }
+
+                HorizontalBox {
+                    padding: 0px;
+                    spacing: 8px;
+                    Text {
+                        text: "Mic";
+                        color: Theme.text-muted;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        min-width: 58px;
+                    }
+                    ComboBox {
+                        model: root.mic-devices;
+                        current-value <=> root.selected-mic;
+                        horizontal-stretch: 1;
+                        selected(val) => { root.select-mic(val); }
+                    }
+                }
+
+                HorizontalBox {
+                    padding: 0px;
+                    spacing: 8px;
+                    Text {
+                        text: "Speaker";
+                        color: Theme.text-muted;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        min-width: 58px;
+                    }
+                    ComboBox {
+                        model: root.speaker-devices;
+                        current-value <=> root.selected-speaker;
+                        horizontal-stretch: 1;
+                        selected(val) => { root.select-speaker(val); }
+                    }
+                }
+            }
+        }
+
+        // ── Incoming call banner ─────────────────────────────────────────
+        if root.sip-state == 4 : Rectangle {
+            background: #2b2342;
+            border-radius: 10px;
+            border-width: 2px;
+            border-color: Theme.warn-yellow;
+
+            VerticalBox {
+                padding: 12px;
+                spacing: 8px;
+
+                Text {
+                    text: "INCOMING CALL";
+                    color: Theme.warn-yellow;
+                    font-size: 11px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: root.incoming-caller != "" ? root.incoming-caller : "Unknown";
+                    color: Theme.text-primary;
+                    font-size: 20px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                }
+
+                HorizontalBox {
+                    spacing: 10px;
+
+                    Rectangle {
+                        border-radius: 8px;
+                        background: ans-touch.has-hover ? #2e7d32 : Theme.ok-green;
+                        horizontal-stretch: 1;
+                        min-height: 44px;
+                        animate background { duration: 150ms; }
+
+                        ans-touch := TouchArea {
+                            clicked => { root.answer(); }
+                        }
+                        Text {
+                            text: "Answer";
+                            color: white;
+                            font-size: 15px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    Rectangle {
+                        border-radius: 8px;
+                        background: rej-touch.has-hover ? #b71c1c : Theme.err-red;
+                        horizontal-stretch: 1;
+                        min-height: 44px;
+                        animate background { duration: 150ms; }
+
+                        rej-touch := TouchArea {
+                            clicked => { root.reject(); }
+                        }
+                        Text {
+                            text: "Decline";
+                            color: white;
+                            font-size: 15px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── Dialpad panel ────────────────────────────────────────────────
+        Rectangle {
+            background: Theme.surface;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.accent;
+
+            VerticalBox {
+                padding: 12px;
+                spacing: 8px;
+
+                Text {
+                    text: "DIALER";
+                    color: Theme.text-muted;
+                    font-size: 11px;
+                    font-weight: 700;
+                }
+
+                // Number display row
+                HorizontalBox {
+                    spacing: 4px;
+                    LineEdit {
+                        text <=> root.dial-number;
+                        placeholder-text: "Enter number...";
+                        font-size: 20px;
+                        horizontal-stretch: 1;
+                        accepted => {
+                            if (root.sip-state == 2 && root.dial-number != "") {
+                                root.dial(root.dial-number);
+                            }
+                        }
+                    }
+                    Button {
+                        text: "Del";
+                        enabled: root.dial-number != "";
+                        clicked => { root.backspace(); }
+                    }
+                    Button {
+                        text: "Clr";
+                        enabled: root.dial-number != "";
+                        clicked => { root.clear-dial(); }
+                    }
+                }
+
+                // Digit rows — using HorizontalBox rows, no col/row props
+                HorizontalBox {
+                    spacing: 6px;
+                    DigitButton { digit: "1"; sub-label: ""; enabled: root.sip-state >= 2; clicked(d) => { root.digit-pressed(d); } }
+                    DigitButton { digit: "2"; sub-label: "ABC"; enabled: root.sip-state >= 2; clicked(d) => { root.digit-pressed(d); } }
+                    DigitButton { digit: "3"; sub-label: "DEF"; enabled: root.sip-state >= 2; clicked(d) => { root.digit-pressed(d); } }
+                }
+                HorizontalBox {
+                    spacing: 6px;
+                    DigitButton { digit: "4"; sub-label: "GHI"; enabled: root.sip-state >= 2; clicked(d) => { root.digit-pressed(d); } }
+                    DigitButton { digit: "5"; sub-label: "JKL"; enabled: root.sip-state >= 2; clicked(d) => { root.digit-pressed(d); } }
+                    DigitButton { digit: "6"; sub-label: "MNO"; enabled: root.sip-state >= 2; clicked(d) => { root.digit-pressed(d); } }
+                }
+                HorizontalBox {
+                    spacing: 6px;
+                    DigitButton { digit: "7"; sub-label: "PQRS"; enabled: root.sip-state >= 2; clicked(d) => { root.digit-pressed(d); } }
+                    DigitButton { digit: "8"; sub-label: "TUV"; enabled: root.sip-state >= 2; clicked(d) => { root.digit-pressed(d); } }
+                    DigitButton { digit: "9"; sub-label: "WXYZ"; enabled: root.sip-state >= 2; clicked(d) => { root.digit-pressed(d); } }
+                }
+                HorizontalBox {
+                    spacing: 6px;
+                    DigitButton { digit: "*"; sub-label: ""; enabled: root.sip-state >= 2; clicked(d) => { root.digit-pressed(d); } }
+                    DigitButton { digit: "0"; sub-label: "+"; enabled: root.sip-state >= 2; clicked(d) => { root.digit-pressed(d); } }
+                    DigitButton { digit: "#"; sub-label: ""; enabled: root.sip-state >= 2; clicked(d) => { root.digit-pressed(d); } }
+                }
+
+                // Call / Hangup buttons
+                HorizontalBox {
+                    spacing: 10px;
+
+                    // Call button
+                    Rectangle {
+                        border-radius: 8px;
+                        background: call-touch.has-hover && root.sip-state == 2 && root.dial-number != "" ? #2e7d32 : Theme.ok-green;
+                        horizontal-stretch: 1;
+                        min-height: 48px;
+                        animate background { duration: 150ms; }
+
+                        call-touch := TouchArea {
+                            enabled: root.sip-state == 2 && root.dial-number != "";
+                            clicked => { root.dial(root.dial-number); }
+                        }
+                        Text {
+                            text: "Call";
+                            color: root.sip-state == 2 && root.dial-number != "" ? white : #666;
+                            font-size: 15px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    // Hang up button
+                    Rectangle {
+                        border-radius: 8px;
+                        background: hup-touch.has-hover && root.sip-state == 3 ? #b71c1c : Theme.err-red;
+                        horizontal-stretch: 1;
+                        min-height: 48px;
+                        animate background { duration: 150ms; }
+
+                        hup-touch := TouchArea {
+                            enabled: root.sip-state == 3;
+                            clicked => { root.hangup(); }
+                        }
+                        Text {
+                            text: "Hang Up";
+                            color: root.sip-state == 3 ? white : #666;
+                            font-size: 15px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── Log panel ────────────────────────────────────────────────────
+        Rectangle {
+            background: Theme.surface;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.accent;
+
+            VerticalBox {
+                padding: 10px;
+                spacing: 6px;
+                Text {
+                    text: "LOG";
+                    color: Theme.text-muted;
+                    font-size: 11px;
+                    font-weight: 700;
+                }
+                LogArea {
+                    log-text: root.log-text;
+                }
+            }
+        }
+
+        // Footer
+        Text {
+            text: "JioFiber / AirFiber IMS Softphone — Rust + Slint";
+            color: Theme.text-muted;
+            font-size: 10px;
+            horizontal-alignment: center;
+        }
+        }
+    }
+}

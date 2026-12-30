@@ -2971,7 +2971,7 @@ dependencies = [
 
 [[package]]
 name = "jvoip-rs"
-version = "0.3.0"
+version = "0.3.2"
 dependencies = [
  "aes-gcm",
  "amr-nb",

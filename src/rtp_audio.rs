@@ -546,7 +546,7 @@ enum AudioResampler {
 
 impl AudioResampler {
     fn new(from_rate: u32, to_rate: u32) -> Self {
-        if from_rate == to_rate {
+        if from_rate == 0 || to_rate == 0 || from_rate == to_rate {
             return AudioResampler::Passthrough;
         }
         if let Ok(sr) = StreamingResampler::new(from_rate, to_rate, ResampleQuality::Voip) {
@@ -634,9 +634,11 @@ impl AudioResampler {
                     let s0 = if idx <= 0 {
                         *prev
                     } else {
-                        src[(idx - 1) as usize]
+                        src.get((idx - 1) as usize).copied().unwrap_or(*prev)
                     };
-                    let s1 = src[idx.max(0) as usize];
+                    let Some(&s1) = src.get(idx.max(0) as usize) else {
+                        break;
+                    };
                     let mut sample = s0 + (s1 - s0) * frac;
                     if let Some(stages) = lp_out.as_mut() {
                         sample = stages[0].process(sample);
@@ -646,7 +648,9 @@ impl AudioResampler {
                     *pos += *step;
                 }
                 *pos -= len;
-                *prev = *src.last().unwrap();
+                if let Some(&last) = src.last() {
+                    *prev = last;
+                }
             }
         }
     }
@@ -667,7 +671,7 @@ fn spawn_audio_thread(
     rx_pcm: Arc<Mutex<VecDeque<i16>>>,
     muted: Arc<AtomicBool>,
     log_cb: LogCallback,
-) -> std_mpsc::Sender<AudioCmd> {
+) -> Result<std_mpsc::Sender<AudioCmd>> {
     let (cmd_tx, cmd_rx) = std_mpsc::channel::<AudioCmd>();
 
     std::thread::Builder::new()
@@ -754,9 +758,9 @@ fn spawn_audio_thread(
             drop(active_out);
             log::info!("[AUDIO] cpal audio thread stopped");
         })
-        .expect("Failed to spawn audio thread");
+        .context("Failed to spawn audio thread")?;
 
-    cmd_tx
+    Ok(cmd_tx)
 }
 
 fn open_input_stream(
@@ -775,6 +779,9 @@ fn open_input_stream(
     let sample_format = supported.sample_format();
     let config: StreamConfig = supported.into();
     let dev_rate = config.sample_rate.0;
+    if dev_rate == 0 {
+        anyhow::bail!("Audio device '{}' reported invalid sample rate 0 Hz", name);
+    }
     let channels = config.channels.max(1) as usize;
     let desc = format!("{} ({} Hz, {} ch, {:?})", name, dev_rate, channels, sample_format);
 
@@ -879,6 +886,9 @@ fn open_output_stream(
     let sample_format = supported.sample_format();
     let config: StreamConfig = supported.into();
     let dev_rate = config.sample_rate.0;
+    if dev_rate == 0 {
+        anyhow::bail!("Audio device '{}' reported invalid sample rate 0 Hz", name);
+    }
     let channels = config.channels.max(1) as usize;
     let desc = format!("{} ({} Hz, {} ch, {:?})", name, dev_rate, channels, sample_format);
 
@@ -1099,7 +1109,7 @@ impl RtpSession {
             Arc::clone(&rx_pcm),
             Arc::clone(&self.muted),
             Arc::clone(&self.log_cb),
-        );
+        )?;
         self.audio_cmd_tx = Some(audio_cmd_tx);
 
         // ── TX task: drain mic PCM → encode → send RTP every 20 ms ────
@@ -1213,6 +1223,9 @@ impl RtpSession {
                     res = rx_sock.recv_from(&mut buf) => {
                         match res {
                             Ok((len, src)) => {
+                                if src.ip() != remote_addr.ip() {
+                                    continue;
+                                }
                                 let Some((hdr, payload)) = unpack_rtp(&buf[..len]) else {
                                     continue;
                                 };
@@ -1271,7 +1284,24 @@ impl RtpSession {
                                     }
                                 }
                             }
-                            Err(_) => break,
+                            // On Windows, ICMP Port Unreachable from early TX packets surfaces
+                            // as WSAECONNRESET (ConnectionReset) on UDP recv_from; ignore it
+                            // so incoming audio stays alive once the remote port opens.
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::ConnectionReset
+                                        | std::io::ErrorKind::WouldBlock
+                                        | std::io::ErrorKind::TimedOut
+                                        | std::io::ErrorKind::Interrupted
+                                ) =>
+                            {
+                                continue;
+                            }
+                            Err(e) => {
+                                emit_log(&rx_log, format!("[-] [RTP RX] recv error: {}", e));
+                                break;
+                            }
                         }
                     }
                 }

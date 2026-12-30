@@ -135,19 +135,45 @@ pub fn load_config(filename: &str) -> Option<SipConfig> {
     Some(cfg)
 }
 
+/// Strip CR/LF from `.env` values to prevent injecting extra keys.
+fn sanitize_env_value(val: &str) -> String {
+    val.chars().filter(|c| *c != '\r' && *c != '\n').collect()
+}
+
 /// Save SIP config as JSON and also write a .env companion file.
+/// Returns an error if saving the JSON config fails at all target locations.
 pub fn save_config(cfg: &SipConfig, filename: &str) -> Result<()> {
     let json = serde_json::to_string_pretty(cfg).context("Serialising config")?;
 
-    // Save to current working directory
-    let _ = std::fs::write(filename, &json);
-
-    // Also save in executable's directory if different
+    let mut targets: Vec<PathBuf> = vec![PathBuf::from(filename)];
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let exe_cfg = dir.join(filename);
-            let _ = std::fs::write(&exe_cfg, &json);
+            if !targets.iter().any(|p| p == &exe_cfg) {
+                targets.push(exe_cfg);
+            }
         }
+    }
+
+    let mut saved_any = false;
+    let mut last_err: Option<std::io::Error> = None;
+    for path in &targets {
+        match std::fs::write(path, &json) {
+            Ok(()) => saved_any = true,
+            Err(e) => {
+                log::warn!("Could not write config to {}: {}", path.display(), e);
+                last_err = Some(e);
+            }
+        }
+    }
+    if !saved_any {
+        return Err(anyhow::anyhow!(
+            "Failed to save {}: {}",
+            filename,
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "no writable location".to_string())
+        ));
     }
 
     let env_content = format!(
@@ -159,19 +185,23 @@ pub fn save_config(cfg: &SipConfig, filename: &str) -> Result<()> {
          JIO_SIP_PROXY={}\n\
          JIO_SIP_PORT={}\n\
          JIO_CLIENT_MAC={}\n",
-        cfg.router_ip,
-        cfg.username,
-        cfg.password,
-        cfg.realm,
-        cfg.proxy,
+        sanitize_env_value(&cfg.router_ip),
+        sanitize_env_value(&cfg.username),
+        sanitize_env_value(&cfg.password),
+        sanitize_env_value(&cfg.realm),
+        sanitize_env_value(&cfg.proxy),
         cfg.proxy_port,
-        cfg.client_mac,
+        sanitize_env_value(&cfg.client_mac),
     );
-    let _ = std::fs::write(".env", &env_content);
+    if let Err(e) = std::fs::write(".env", &env_content) {
+        log::warn!("Could not write .env in CWD: {}", e);
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let exe_env = dir.join(".env");
-            let _ = std::fs::write(&exe_env, &env_content);
+            if let Err(e) = std::fs::write(&exe_env, &env_content) {
+                log::warn!("Could not write .env to {}: {}", exe_env.display(), e);
+            }
         }
     }
 

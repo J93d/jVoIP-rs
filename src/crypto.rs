@@ -24,17 +24,22 @@ pub fn hash_to_reverse_hex(val: u32) -> String {
     hex.as_bytes()
         .chunks(2)
         .rev()
-        .map(|c| std::str::from_utf8(c).unwrap())
+        .filter_map(|c| std::str::from_utf8(c).ok())
         .collect::<String>()
 }
 
 /// Format a hex string into a colon-separated MAC address.
 pub fn hex_to_mac(hex: &str) -> String {
-    let padded = format!("{:0>12}", hex.to_lowercase());
+    let cleaned: String = hex
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let padded = format!("{:0>12}", cleaned);
     padded
         .as_bytes()
         .chunks(2)
-        .map(|c| std::str::from_utf8(c).unwrap())
+        .filter_map(|c| std::str::from_utf8(c).ok())
         .collect::<Vec<_>>()
         .join(":")
 }
@@ -85,7 +90,10 @@ pub fn default_client_uuid() -> String {
 /// (strips any `<`, `>`, or `urn:uuid:` wrapper — Jio's Juice core rejects `urn:uuid:`).
 pub fn format_jio_sip_instance(raw_uuid: &str, client_mac: &str) -> String {
     let trimmed = raw_uuid.trim().trim_matches(|c| c == '<' || c == '>');
-    let stripped = if trimmed.len() >= 9 && trimmed[..9].eq_ignore_ascii_case("urn:uuid:") {
+    let stripped = if trimmed
+        .get(..9)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("urn:uuid:"))
+    {
         &trimmed[9..]
     } else {
         trimmed

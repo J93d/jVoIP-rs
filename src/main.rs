@@ -41,6 +41,7 @@ struct AppState {
     contacts_path: Option<std::path::PathBuf>,
     contacts: Vec<contacts::Contact>,
     contacts_mode: Option<contacts::ProtectionMode>,
+    contacts_passphrase: Option<zeroize::Zeroizing<String>>,
     contacts_locked: bool,
     pending_csv_path: Option<std::path::PathBuf>,
 }
@@ -115,6 +116,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         contacts_path,
         contacts: Vec::new(),
         contacts_mode: None,
+        contacts_passphrase: None,
         contacts_locked: false,
         pending_csv_path: None,
     }));
@@ -807,14 +809,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let ui_weak2 = ui_weak.clone();
         let state2 = Arc::clone(&state);
         ui.on_contacts_open_import(move || {
-            lock_unpoisoned(&state2).pending_csv_path = None;
+            let (is_passphrase, can_merge) = {
+                let mut s = lock_unpoisoned(&state2);
+                s.pending_csv_path = None;
+                (
+                    s.contacts_mode == Some(contacts::ProtectionMode::Passphrase),
+                    !s.contacts_locked && !s.contacts.is_empty(),
+                )
+            };
             if let Some(ui) = ui_weak2.upgrade() {
                 ui.set_import_file_name("No file selected".into());
                 ui.set_import_has_file(false);
+                ui.set_import_merge(can_merge);
+                ui.set_import_enc_mode(if is_passphrase { 1 } else { 0 });
                 ui.set_import_passphrase("".into());
                 ui.set_import_passphrase_confirm("".into());
                 ui.set_contacts_error("".into());
                 ui.set_contacts_confirm_delete(false);
+                ui.set_contacts_confirm_row(-1);
                 ui.set_contacts_view_mode(4);
             }
         });
@@ -882,12 +894,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return;
             };
             let enc_mode_idx = ui.get_import_enc_mode();
+            let want_merge = ui.get_import_merge();
             let pw = zeroize::Zeroizing::new(ui.get_import_passphrase().to_string());
             let pw_confirm = zeroize::Zeroizing::new(ui.get_import_passphrase_confirm().to_string());
 
-            let (csv_path_opt, store_path_opt) = {
+            let (csv_path_opt, store_path_opt, existing_contacts, cached_pw, do_merge) = {
                 let s = lock_unpoisoned(&state2);
-                (s.pending_csv_path.clone(), s.contacts_path.clone())
+                let merge = want_merge && !s.contacts_locked && !s.contacts.is_empty();
+                let existing = if merge {
+                    s.contacts.clone()
+                } else {
+                    Vec::new()
+                };
+                let cached = if !s.contacts_locked {
+                    s.contacts_passphrase.clone()
+                } else {
+                    None
+                };
+                (
+                    s.pending_csv_path.clone(),
+                    s.contacts_path.clone(),
+                    existing,
+                    cached,
+                    merge,
+                )
             };
             let Some(csv_path) = csv_path_opt else {
                 ui.set_contacts_error("Please browse and select a CSV file first.".into());
@@ -898,18 +928,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return;
             };
 
-            let mode = if enc_mode_idx == 1 {
-                if pw.chars().count() < 6 {
-                    ui.set_contacts_error("Passphrase must be at least 6 characters.".into());
-                    return;
+            let (mode, pw_opt) = if enc_mode_idx == 1 {
+                if pw.is_empty() && pw_confirm.is_empty() {
+                    if let Some(existing_pw) = cached_pw {
+                        (contacts::ProtectionMode::Passphrase, Some(existing_pw))
+                    } else {
+                        ui.set_contacts_error("Passphrase must be at least 6 characters.".into());
+                        return;
+                    }
+                } else {
+                    if pw.chars().count() < 6 {
+                        ui.set_contacts_error("Passphrase must be at least 6 characters.".into());
+                        return;
+                    }
+                    if pw.as_str() != pw_confirm.as_str() {
+                        ui.set_contacts_error("Passphrases do not match.".into());
+                        return;
+                    }
+                    (contacts::ProtectionMode::Passphrase, Some(pw))
                 }
-                if pw.as_str() != pw_confirm.as_str() {
-                    ui.set_contacts_error("Passphrases do not match.".into());
-                    return;
-                }
-                contacts::ProtectionMode::Passphrase
             } else {
-                contacts::ProtectionMode::Dpapi
+                (contacts::ProtectionMode::Dpapi, None)
             };
 
             // Clear passphrase fields from UI immediately.
@@ -921,33 +960,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let uw = ui_weak2.clone();
             let st = Arc::clone(&state2);
             rt2.spawn(async move {
-                let pw_opt = if mode == contacts::ProtectionMode::Passphrase {
-                    Some(pw)
-                } else {
-                    None
-                };
-                let result = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<contacts::Contact>> {
-                    let imported = contacts::import_csv_file(&csv_path)?;
-                    if imported.is_empty() {
-                        anyhow::bail!("No valid phone numbers found in CSV.");
-                    }
-                    contacts::save_encrypted(
-                        &store_path,
-                        &imported,
-                        mode,
-                        pw_opt.as_deref().map(|s| s.as_str()),
-                    )?;
-                    Ok(imported)
-                })
+                let pw_for_state = pw_opt.clone();
+                let result = tokio::task::spawn_blocking(
+                    move || -> anyhow::Result<(Vec<contacts::Contact>, usize, bool)> {
+                        let imported = contacts::import_csv_file(&csv_path)?;
+                        if imported.is_empty() {
+                            anyhow::bail!("No valid phone numbers found in CSV.");
+                        }
+                        let (final_list, added_count) = if do_merge {
+                            contacts::merge_contacts(&existing_contacts, imported)
+                        } else {
+                            let c = imported.len();
+                            (imported, c)
+                        };
+                        contacts::save_encrypted(
+                            &store_path,
+                            &final_list,
+                            mode,
+                            pw_opt.as_deref().map(|s| s.as_str()),
+                        )?;
+                        Ok((final_list, added_count, do_merge))
+                    },
+                )
                 .await;
 
                 match result {
-                    Ok(Ok(imported)) => {
-                        let count = imported.len();
+                    Ok(Ok((final_list, added_count, merged))) => {
+                        let total = final_list.len();
                         {
                             let mut s = lock_unpoisoned(&st);
-                            s.contacts = imported;
+                            s.contacts = final_list;
                             s.contacts_mode = Some(mode);
+                            s.contacts_passphrase = pw_for_state;
                             s.contacts_locked = false;
                             s.pending_csv_path = None;
                         }
@@ -958,26 +1002,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 ui.set_import_file_name("No file selected".into());
                                 ui.set_import_has_file(false);
                                 ui.set_contacts_search("".into());
-                                ui.set_contacts_view_mode(if mode == contacts::ProtectionMode::Passphrase {
-                                    2
+                                ui.set_contacts_view_mode(
+                                    if mode == contacts::ProtectionMode::Passphrase {
+                                        2
+                                    } else {
+                                        1
+                                    },
+                                );
+                                let notice = if merged {
+                                    format!(
+                                        "Merged {} new contacts ({} total, encrypted). Delete your plaintext CSV and empty Recycle Bin.",
+                                        added_count, total
+                                    )
                                 } else {
-                                    1
-                                });
-                                ui.set_contacts_notice(
                                     format!(
                                         "Imported {} contacts (encrypted). Delete your plaintext CSV and empty Recycle Bin.",
-                                        count
+                                        total
                                     )
-                                    .as_str()
-                                    .into(),
-                                );
+                                };
+                                ui.set_contacts_notice(notice.as_str().into());
                                 refresh_contacts_model(&ui, &st, "");
                                 let q = ui.get_dial_number().to_string();
                                 update_dial_suggestions(&ui, &st, &q);
-                                log_both(
-                                    &ui,
-                                    &format!("[CONTACTS] Imported {} contacts (encrypted).", count),
-                                );
+                                let log_msg = if merged {
+                                    format!(
+                                        "[CONTACTS] Merged {} new contacts ({} total, encrypted).",
+                                        added_count, total
+                                    )
+                                } else {
+                                    format!("[CONTACTS] Imported {} contacts (encrypted).", total)
+                                };
+                                log_both(&ui, &log_msg);
                             }
                         })
                         .ok();
@@ -997,6 +1052,361 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             if let Some(ui) = uw.upgrade() {
                                 ui.set_contacts_busy(false);
                                 ui.set_contacts_error("Import task failed unexpectedly.".into());
+                            }
+                        })
+                        .ok();
+                    }
+                }
+            });
+        });
+    }
+
+    {
+        let ui_weak2 = ui_weak.clone();
+        let state2 = Arc::clone(&state);
+        ui.on_contacts_open_add(move || {
+            let (locked, needs_enc) = {
+                let s = lock_unpoisoned(&state2);
+                (s.contacts_locked, s.contacts_mode.is_none())
+            };
+            if locked {
+                return;
+            }
+            if let Some(ui) = ui_weak2.upgrade() {
+                ui.set_add_name("".into());
+                ui.set_add_phone("".into());
+                ui.set_add_label("".into());
+                ui.set_add_needs_enc_mode(needs_enc);
+                ui.set_add_enc_mode(0);
+                ui.set_add_passphrase("".into());
+                ui.set_add_passphrase_confirm("".into());
+                ui.set_contacts_error("".into());
+                ui.set_contacts_confirm_delete(false);
+                ui.set_contacts_confirm_row(-1);
+                ui.set_contacts_view_mode(5);
+            }
+        });
+    }
+
+    {
+        let ui_weak2 = ui_weak.clone();
+        let state2 = Arc::clone(&state);
+        ui.on_contacts_cancel_add(move || {
+            let mode = {
+                let s = lock_unpoisoned(&state2);
+                current_contacts_view_mode(&s)
+            };
+            if let Some(ui) = ui_weak2.upgrade() {
+                ui.set_add_name("".into());
+                ui.set_add_phone("".into());
+                ui.set_add_label("".into());
+                ui.set_add_passphrase("".into());
+                ui.set_add_passphrase_confirm("".into());
+                ui.set_contacts_error("".into());
+                ui.set_contacts_view_mode(mode);
+            }
+        });
+    }
+
+    {
+        let rt2 = Arc::clone(&rt);
+        let ui_weak2 = ui_weak.clone();
+        let state2 = Arc::clone(&state);
+        ui.on_contacts_submit_add(move || {
+            let Some(ui) = ui_weak2.upgrade() else {
+                return;
+            };
+            let raw_name = ui.get_add_name().to_string();
+            let raw_phone = ui.get_add_phone().to_string();
+            let raw_label = ui.get_add_label().to_string();
+            let new_contact = match contacts::normalize_manual_contact(&raw_name, &raw_phone, &raw_label) {
+                Ok(c) => c,
+                Err(e) => {
+                    ui.set_contacts_error(e.to_string().as_str().into());
+                    return;
+                }
+            };
+
+            let (locked, existing_mode, cached_pw, store_path_opt, mut working_contacts) = {
+                let s = lock_unpoisoned(&state2);
+                (
+                    s.contacts_locked,
+                    s.contacts_mode,
+                    s.contacts_passphrase.clone(),
+                    s.contacts_path.clone(),
+                    s.contacts.clone(),
+                )
+            };
+            if locked {
+                ui.set_contacts_error("Unlock contacts before adding a contact.".into());
+                return;
+            }
+            let Some(store_path) = store_path_opt else {
+                ui.set_contacts_error("Cannot locate %LOCALAPPDATA% for storing contacts.".into());
+                return;
+            };
+
+            let (mode, pw_opt) = match existing_mode {
+                Some(contacts::ProtectionMode::Dpapi) => (contacts::ProtectionMode::Dpapi, None),
+                Some(contacts::ProtectionMode::Passphrase) => match cached_pw {
+                    Some(pw) => (contacts::ProtectionMode::Passphrase, Some(pw)),
+                    None => {
+                        ui.set_contacts_error("Unlock contacts with your passphrase first.".into());
+                        return;
+                    }
+                },
+                None => {
+                    let enc_idx = ui.get_add_enc_mode();
+                    if enc_idx == 1 {
+                        let pw = zeroize::Zeroizing::new(ui.get_add_passphrase().to_string());
+                        let pw_confirm =
+                            zeroize::Zeroizing::new(ui.get_add_passphrase_confirm().to_string());
+                        if pw.chars().count() < 6 {
+                            ui.set_contacts_error(
+                                "Passphrase must be at least 6 characters.".into(),
+                            );
+                            return;
+                        }
+                        if pw.as_str() != pw_confirm.as_str() {
+                            ui.set_contacts_error("Passphrases do not match.".into());
+                            return;
+                        }
+                        ui.set_add_passphrase("".into());
+                        ui.set_add_passphrase_confirm("".into());
+                        (contacts::ProtectionMode::Passphrase, Some(pw))
+                    } else {
+                        (contacts::ProtectionMode::Dpapi, None)
+                    }
+                }
+            };
+
+            if let Err(e) = contacts::add_contact(&mut working_contacts, new_contact) {
+                ui.set_contacts_error(e.to_string().as_str().into());
+                return;
+            }
+
+            ui.set_contacts_error("".into());
+            ui.set_contacts_busy(true);
+
+            let uw = ui_weak2.clone();
+            let st = Arc::clone(&state2);
+            rt2.spawn(async move {
+                let pw_for_state = pw_opt.clone();
+                let result = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<contacts::Contact>> {
+                    contacts::save_encrypted(
+                        &store_path,
+                        &working_contacts,
+                        mode,
+                        pw_opt.as_deref().map(|s| s.as_str()),
+                    )?;
+                    Ok(working_contacts)
+                })
+                .await;
+
+                match result {
+                    Ok(Ok(updated)) => {
+                        let total = updated.len();
+                        {
+                            let mut s = lock_unpoisoned(&st);
+                            s.contacts = updated;
+                            s.contacts_mode = Some(mode);
+                            s.contacts_passphrase = pw_for_state;
+                            s.contacts_locked = false;
+                        }
+                        slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = uw.upgrade() {
+                                ui.set_contacts_busy(false);
+                                ui.set_contacts_locked(false);
+                                ui.set_add_name("".into());
+                                ui.set_add_phone("".into());
+                                ui.set_add_label("".into());
+                                ui.set_add_needs_enc_mode(false);
+                                ui.set_add_passphrase("".into());
+                                ui.set_add_passphrase_confirm("".into());
+                                ui.set_contacts_search("".into());
+                                ui.set_contacts_error("".into());
+                                ui.set_contacts_view_mode(
+                                    if mode == contacts::ProtectionMode::Passphrase {
+                                        2
+                                    } else {
+                                        1
+                                    },
+                                );
+                                refresh_contacts_model(&ui, &st, "");
+                                let q = ui.get_dial_number().to_string();
+                                update_dial_suggestions(&ui, &st, &q);
+                                append_log(
+                                    &ui,
+                                    &format!(
+                                        "[CONTACTS] Added 1 contact ({} total, encrypted).",
+                                        total
+                                    ),
+                                );
+                            }
+                        })
+                        .ok();
+                    }
+                    Ok(Err(e)) => {
+                        let err = e.to_string();
+                        slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = uw.upgrade() {
+                                ui.set_contacts_busy(false);
+                                ui.set_contacts_error(err.as_str().into());
+                            }
+                        })
+                        .ok();
+                    }
+                    Err(_) => {
+                        slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = uw.upgrade() {
+                                ui.set_contacts_busy(false);
+                                ui.set_contacts_error("Failed to save contact.".into());
+                            }
+                        })
+                        .ok();
+                    }
+                }
+            });
+        });
+    }
+
+    {
+        let rt2 = Arc::clone(&rt);
+        let ui_weak2 = ui_weak.clone();
+        let state2 = Arc::clone(&state);
+        ui.on_contacts_delete_entry(move |name, phone, label| {
+            let Some(ui) = ui_weak2.upgrade() else {
+                return;
+            };
+            if ui.get_contacts_busy() {
+                return;
+            }
+
+            let (locked, mode_opt, cached_pw, store_path_opt, mut working_contacts) = {
+                let s = lock_unpoisoned(&state2);
+                (
+                    s.contacts_locked,
+                    s.contacts_mode,
+                    s.contacts_passphrase.clone(),
+                    s.contacts_path.clone(),
+                    s.contacts.clone(),
+                )
+            };
+            if locked {
+                return;
+            }
+            let (Some(mode), Some(store_path)) = (mode_opt, store_path_opt) else {
+                return;
+            };
+            let pw_opt = if mode == contacts::ProtectionMode::Passphrase {
+                match cached_pw {
+                    Some(pw) => Some(pw),
+                    None => {
+                        ui.set_contacts_error("Unlock contacts with your passphrase first.".into());
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+
+            if !contacts::remove_contact(
+                &mut working_contacts,
+                name.as_str(),
+                phone.as_str(),
+                label.as_str(),
+            ) {
+                let q = ui.get_contacts_search().to_string();
+                refresh_contacts_model(&ui, &state2, &q);
+                return;
+            }
+
+            ui.set_contacts_error("".into());
+            ui.set_contacts_busy(true);
+
+            let uw = ui_weak2.clone();
+            let st = Arc::clone(&state2);
+            rt2.spawn(async move {
+                let result = tokio::task::spawn_blocking(
+                    move || -> anyhow::Result<Vec<contacts::Contact>> {
+                        if working_contacts.is_empty() {
+                            contacts::delete_store(&store_path)?;
+                        } else {
+                            contacts::save_encrypted(
+                                &store_path,
+                                &working_contacts,
+                                mode,
+                                pw_opt.as_deref().map(|s| s.as_str()),
+                            )?;
+                        }
+                        Ok(working_contacts)
+                    },
+                )
+                .await;
+
+                match result {
+                    Ok(Ok(updated)) => {
+                        let is_empty = updated.is_empty();
+                        let total = updated.len();
+                        {
+                            let mut s = lock_unpoisoned(&st);
+                            s.contacts = updated;
+                            if is_empty {
+                                s.contacts_mode = None;
+                                s.contacts_passphrase = None;
+                                s.contacts_locked = false;
+                            }
+                        }
+                        slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = uw.upgrade() {
+                                ui.set_contacts_busy(false);
+                                ui.set_contacts_confirm_row(-1);
+                                if is_empty {
+                                    ui.set_contacts_locked(false);
+                                    ui.set_contacts_view_mode(0);
+                                    ui.set_contacts_search("".into());
+                                    ui.set_contacts_notice("".into());
+                                    ui.set_contacts_total(0);
+                                    ui.set_contacts_list(ModelRc::new(VecModel::from(Vec::new())));
+                                    ui.set_dial_suggestions(ModelRc::new(VecModel::from(
+                                        Vec::new(),
+                                    )));
+                                    append_log(
+                                        &ui,
+                                        "[CONTACTS] Deleted last contact; removed encrypted store.",
+                                    );
+                                } else {
+                                    let q = ui.get_contacts_search().to_string();
+                                    refresh_contacts_model(&ui, &st, &q);
+                                    let dq = ui.get_dial_number().to_string();
+                                    update_dial_suggestions(&ui, &st, &dq);
+                                    append_log(
+                                        &ui,
+                                        &format!(
+                                            "[CONTACTS] Deleted 1 contact ({} remaining, encrypted).",
+                                            total
+                                        ),
+                                    );
+                                }
+                            }
+                        })
+                        .ok();
+                    }
+                    Ok(Err(e)) => {
+                        let err = e.to_string();
+                        slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = uw.upgrade() {
+                                ui.set_contacts_busy(false);
+                                ui.set_contacts_error(err.as_str().into());
+                            }
+                        })
+                        .ok();
+                    }
+                    Err(_) => {
+                        slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = uw.upgrade() {
+                                ui.set_contacts_busy(false);
+                                ui.set_contacts_error("Failed to delete contact.".into());
                             }
                         })
                         .ok();
@@ -1028,17 +1438,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let st = Arc::clone(&state2);
             rt2.spawn(async move {
                 let result = tokio::task::spawn_blocking(move || {
-                    contacts::load_encrypted(&store_path, Some(pw.as_str()))
+                    let loaded = contacts::load_encrypted(&store_path, Some(pw.as_str()))?;
+                    Ok::<_, anyhow::Error>((loaded, pw))
                 })
                 .await;
 
                 match result {
-                    Ok(Ok((loaded, mode))) => {
+                    Ok(Ok(((loaded, mode), pw))) => {
                         let count = loaded.len();
                         {
                             let mut s = lock_unpoisoned(&st);
                             s.contacts = loaded;
                             s.contacts_mode = Some(mode);
+                            s.contacts_passphrase = if mode == contacts::ProtectionMode::Passphrase {
+                                Some(pw)
+                            } else {
+                                None
+                            };
                             s.contacts_locked = false;
                         }
                         slint::invoke_from_event_loop(move || {
@@ -1095,6 +1511,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             {
                 let mut s = lock_unpoisoned(&state2);
                 s.contacts.clear(); // Contact derives Zeroize(drop)
+                s.contacts_passphrase = None; // Zeroizing<String> wiped on drop
                 s.contacts_locked = true;
             }
             if let Some(ui) = ui_weak2.upgrade() {
@@ -1102,6 +1519,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ui.set_contacts_view_mode(3);
                 ui.set_contacts_search("".into());
                 ui.set_contacts_error("".into());
+                ui.set_contacts_confirm_row(-1);
+                ui.set_contacts_confirm_delete(false);
+                ui.set_add_name("".into());
+                ui.set_add_phone("".into());
+                ui.set_add_label("".into());
+                ui.set_add_passphrase("".into());
+                ui.set_add_passphrase_confirm("".into());
                 ui.set_contacts_total(0);
                 ui.set_contacts_list(ModelRc::new(VecModel::from(Vec::new())));
                 ui.set_dial_suggestions(ModelRc::new(VecModel::from(Vec::new())));
@@ -1114,10 +1538,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let ui_weak2 = ui_weak.clone();
         let state2 = Arc::clone(&state);
         ui.on_contacts_delete_all(move || {
+            if let Some(ui) = ui_weak2.upgrade() {
+                if ui.get_contacts_busy() {
+                    return;
+                }
+            }
             let path_opt = {
                 let mut s = lock_unpoisoned(&state2);
                 s.contacts.clear();
                 s.contacts_mode = None;
+                s.contacts_passphrase = None;
                 s.contacts_locked = false;
                 s.pending_csv_path = None;
                 s.contacts_path.clone()
@@ -1131,6 +1561,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ui.set_contacts_search("".into());
                 ui.set_contacts_error("".into());
                 ui.set_contacts_notice("".into());
+                ui.set_contacts_confirm_row(-1);
+                ui.set_contacts_confirm_delete(false);
+                ui.set_add_name("".into());
+                ui.set_add_phone("".into());
+                ui.set_add_label("".into());
+                ui.set_add_passphrase("".into());
+                ui.set_add_passphrase_confirm("".into());
                 ui.set_contacts_total(0);
                 ui.set_contacts_list(ModelRc::new(VecModel::from(Vec::new())));
                 ui.set_dial_suggestions(ModelRc::new(VecModel::from(Vec::new())));
@@ -1558,6 +1995,7 @@ fn refresh_contacts_model(ui: &AppWindow, state: &Arc<Mutex<AppState>>, query: &
             (s.contacts.len(), mapped)
         }
     };
+    ui.set_contacts_confirm_row(-1);
     ui.set_contacts_total(total as i32);
     ui.set_contacts_list(ModelRc::new(VecModel::from(items)));
 }

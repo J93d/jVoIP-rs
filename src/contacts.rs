@@ -596,14 +596,102 @@ pub fn import_csv_bytes(bytes: &[u8]) -> Result<Vec<Contact>> {
         }
     }
 
-    out.sort_by(|a, b| {
+    sort_contacts(&mut out);
+
+    Ok(out)
+}
+
+/// Sort contacts case-insensitively by name, then by phone number.
+pub fn sort_contacts(contacts: &mut [Contact]) {
+    contacts.sort_by(|a, b| {
         a.name
             .to_ascii_lowercase()
             .cmp(&b.name.to_ascii_lowercase())
             .then_with(|| a.phone.cmp(&b.phone))
     });
+}
 
-    Ok(out)
+fn contact_dedup_key(contact: &Contact) -> (String, String) {
+    (
+        contact.name.to_ascii_lowercase(),
+        digits_only(&contact.phone),
+    )
+}
+
+/// Validate and normalize a manually entered contact.
+pub fn normalize_manual_contact(name: &str, phone: &str, label: &str) -> Result<Contact> {
+    let clean_name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean_name.is_empty() {
+        bail!("Name is required.");
+    }
+    if clean_name.chars().count() > 120 {
+        bail!("Name is too long (max 120 characters).");
+    }
+    let clean_phone = clean_phone_display(phone);
+    if digits_only(&clean_phone).is_empty() {
+        bail!("Phone number must contain at least one digit.");
+    }
+    if clean_phone.chars().count() > 40 {
+        bail!("Phone number is too long (max 40 characters).");
+    }
+    let clean_label = label.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean_label.chars().count() > 40 {
+        bail!("Label is too long (max 40 characters).");
+    }
+    Ok(Contact {
+        name: clean_name,
+        phone: clean_phone,
+        label: clean_label,
+    })
+}
+
+/// Insert a single contact, rejecting exact `(name, phone-digits)` duplicates, and keep sorted.
+pub fn add_contact(contacts: &mut Vec<Contact>, contact: Contact) -> Result<()> {
+    if contacts.len() >= MAX_CONTACTS {
+        bail!("Too many contacts (max {})", MAX_CONTACTS);
+    }
+    let key = contact_dedup_key(&contact);
+    if contacts.iter().any(|c| contact_dedup_key(c) == key) {
+        bail!("A contact with this name and phone number already exists.");
+    }
+    contacts.push(contact);
+    sort_contacts(contacts);
+    Ok(())
+}
+
+/// Remove the first contact matching exact `(name, phone, label)`.
+pub fn remove_contact(contacts: &mut Vec<Contact>, name: &str, phone: &str, label: &str) -> bool {
+    if let Some(idx) = contacts
+        .iter()
+        .position(|c| c.name == name && c.phone == phone && c.label == label)
+    {
+        contacts.remove(idx);
+        true
+    } else {
+        false
+    }
+}
+
+/// Merge newly imported contacts into an existing list, skipping `(name, phone-digits)` duplicates.
+/// Returns `(merged_contacts, newly_added_count)`.
+pub fn merge_contacts(existing: &[Contact], incoming: Vec<Contact>) -> (Vec<Contact>, usize) {
+    let mut seen: HashSet<(String, String)> = existing.iter().map(contact_dedup_key).collect();
+    let mut merged = existing.to_vec();
+    let mut added = 0usize;
+
+    for contact in incoming {
+        if merged.len() >= MAX_CONTACTS {
+            break;
+        }
+        let key = contact_dedup_key(&contact);
+        if seen.insert(key) {
+            merged.push(contact);
+            added += 1;
+        }
+    }
+
+    sort_contacts(&mut merged);
+    (merged, added)
 }
 
 fn build_display_name(
@@ -632,10 +720,14 @@ fn build_display_name(
 
 fn clean_phone_display(raw: &str) -> String {
     let trimmed = raw.trim();
-    // Keep only printable dialing characters and readable separators.
+    // Keep only printable dialing characters and readable separators (turning any whitespace into single spaces).
     trimmed
         .chars()
-        .filter(|c| c.is_ascii_digit() || matches!(c, '+' | '*' | '#' | ' ' | '-' | '(' | ')'))
+        .filter(|c| {
+            c.is_ascii_digit()
+                || c.is_whitespace()
+                || matches!(c, '+' | '*' | '#' | '-' | '(' | ')')
+        })
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -994,5 +1086,55 @@ mod tests {
         assert_eq!(loaded, list);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_manual_add_remove_and_merge() {
+        let mut list = sample_contacts();
+
+        // Reject invalid inputs
+        assert!(normalize_manual_contact("   ", "98200", "").is_err());
+        assert!(normalize_manual_contact("Test", "abc", "").is_err());
+
+        // Normalize and add
+        let mom = normalize_manual_contact("  Mom  ", "+91  98111\t44556 ", " Family ").unwrap();
+        assert_eq!(mom.name, "Mom");
+        assert_eq!(mom.phone, "+91 98111 44556");
+        assert_eq!(mom.label, "Family");
+
+        add_contact(&mut list, mom.clone()).unwrap();
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].name, "Aarav Sharma");
+        assert_eq!(list[1].name, "Mom");
+        assert_eq!(list[2].name, "Priya Nair");
+
+        // Duplicate (case-insensitive name + same digits) rejected
+        let dup = normalize_manual_contact("mom", "919811144556", "Mobile").unwrap();
+        assert!(add_contact(&mut list, dup).is_err());
+        assert_eq!(list.len(), 3);
+
+        // Merge with overlapping + new contact
+        let incoming = vec![
+            Contact {
+                name: "priya nair".to_string(),
+                phone: "919820155432".to_string(),
+                label: "Work".to_string(),
+            },
+            Contact {
+                name: "Vikram".to_string(),
+                phone: "022 2600 1080".to_string(),
+                label: "Office".to_string(),
+            },
+        ];
+        let (merged, added) = merge_contacts(&list, incoming);
+        assert_eq!(added, 1);
+        assert_eq!(merged.len(), 4);
+        assert_eq!(merged[3].name, "Vikram");
+
+        // Remove individual contact
+        let mut list = merged;
+        assert!(remove_contact(&mut list, "Mom", "+91 98111 44556", "Family"));
+        assert_eq!(list.len(), 3);
+        assert!(!remove_contact(&mut list, "Mom", "+91 98111 44556", "Family"));
     }
 }

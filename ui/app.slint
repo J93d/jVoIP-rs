@@ -238,13 +238,14 @@ export component AppWindow inherits Window {
     // ── Tabs & Contacts state properties ──────────────────────────────────
     // 0=Dialer, 1=Contacts, 2=Setup
     in-out property <int>    active-tab:          0;
-    // 0=empty, 1=unlocked-dpapi, 2=unlocked-pass, 3=locked, 4=import
+    // 0=empty, 1=unlocked-dpapi, 2=unlocked-pass, 3=locked, 4=import, 5=add
     in-out property <int>    contacts-view-mode:  0;
     in-out property <bool>   contacts-info-open:  false;
     in-out property <bool>   contacts-url-copied: false;
     in-out property <bool>   contacts-locked:     false;
     in-out property <bool>   contacts-busy:       false;
     in-out property <bool>   contacts-confirm-delete: false;
+    in-out property <int>    contacts-confirm-row: -1;
     in-out property <string> contacts-search:     "";
     in-out property <string> contacts-error:      "";
     in-out property <string> contacts-notice:     "";
@@ -255,10 +256,20 @@ export component AppWindow inherits Window {
     // Import dialog fields
     in-out property <string> import-file-name:    "No file selected";
     in-out property <bool>   import-has-file:     false;
+    in-out property <bool>   import-merge:        true;
     // 0=DPAPI, 1=Passphrase
     in-out property <int>    import-enc-mode:     0;
     in-out property <string> import-passphrase:   "";
     in-out property <string> import-passphrase-confirm: "";
+    // Add contact dialog fields
+    in-out property <string> add-name:            "";
+    in-out property <string> add-phone:           "";
+    in-out property <string> add-label:           "";
+    in-out property <bool>   add-needs-enc-mode:  false;
+    // 0=DPAPI, 1=Passphrase
+    in-out property <int>    add-enc-mode:        0;
+    in-out property <string> add-passphrase:      "";
+    in-out property <string> add-passphrase-confirm: "";
     // Unlock field
     in-out property <string> unlock-passphrase:   "";
 
@@ -288,6 +299,10 @@ export component AppWindow inherits Window {
     callback contacts-open-import();
     callback contacts-cancel-import();
     callback contacts-submit-import();
+    callback contacts-open-add();
+    callback contacts-cancel-add();
+    callback contacts-submit-add();
+    callback contacts-delete-entry(string, string, string);
     callback contacts-unlock(string);
     callback contacts-lock();
     callback contacts-delete-all();
@@ -332,6 +347,7 @@ export component AppWindow inherits Window {
         root.contacts-view-mode == 2 ? "Passphrase · Unlocked" :
         root.contacts-view-mode == 3 ? "Locked" :
         root.contacts-view-mode == 4 ? "Import CSV" :
+        root.contacts-view-mode == 5 ? "Add Contact" :
                                        "Empty";
 
     property <color> contacts-badge-color:
@@ -339,6 +355,7 @@ export component AppWindow inherits Window {
         root.contacts-view-mode == 2 ? Theme.info-blue :
         root.contacts-view-mode == 3 ? Theme.warn-yellow :
         root.contacts-view-mode == 4 ? Theme.info-blue :
+        root.contacts-view-mode == 5 ? Theme.info-blue :
                                        Theme.text-muted;
 
     // ── Root scrollable layout ────────────────────────────────────────────
@@ -853,9 +870,17 @@ export component AppWindow inherits Window {
                     VerticalLayout {
                         alignment: center;
                         CompactButton {
+                            label: "+ Add";
+                            enabled: !root.contacts-busy && !root.contacts-locked && root.contacts-view-mode != 5;
+                            clicked => { root.contacts-open-add(); }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        CompactButton {
                             label: "Import CSV";
                             primary: true;
-                            enabled: !root.contacts-busy;
+                            enabled: !root.contacts-busy && root.contacts-view-mode != 4;
                             clicked => { root.contacts-open-import(); }
                         }
                     }
@@ -1012,14 +1037,14 @@ export component AppWindow inherits Window {
                         alignment: center;
 
                         Text {
-                            text: "No contacts imported yet";
+                            text: "No contacts yet";
                             color: Theme.text-primary;
                             font-size: 14px;
                             font-weight: 700;
                             horizontal-alignment: center;
                         }
                         Text {
-                            text: "Click 'i' above for the Google Contacts export link, then import your CSV. Stored encrypted locally — never in plaintext.";
+                            text: "Add contacts manually or click 'i' above for the Google Contacts CSV export link. Stored encrypted locally — never in plaintext.";
                             color: Theme.text-muted;
                             font-size: 12px;
                             wrap: word-wrap;
@@ -1027,9 +1052,16 @@ export component AppWindow inherits Window {
                         }
                         HorizontalLayout {
                             alignment: center;
+                            spacing: 8px;
+                            CompactButton {
+                                label: "+ Add contact";
+                                enabled: !root.contacts-busy;
+                                clicked => { root.contacts-open-add(); }
+                            }
                             CompactButton {
                                 label: "Import contacts.csv";
                                 primary: true;
+                                enabled: !root.contacts-busy;
                                 clicked => { root.contacts-open-import(); }
                             }
                         }
@@ -1046,7 +1078,10 @@ export component AppWindow inherits Window {
                             text <=> root.contacts-search;
                             placeholder-text: "Search name or number...";
                             horizontal-stretch: 1;
-                            edited(q) => { root.contacts-search-changed(q); }
+                            edited(q) => {
+                                root.contacts-confirm-row = -1;
+                                root.contacts-search-changed(q);
+                            }
                         }
                         if root.contacts-view-mode == 2 : VerticalLayout {
                             alignment: center;
@@ -1082,18 +1117,22 @@ export component AppWindow inherits Window {
 
                             cl-content := VerticalLayout {
                                 width: cl-sv.visible-width;
-                                for c in root.contacts-list : Rectangle {
+                                for c[idx] in root.contacts-list : Rectangle {
                                     height: 48px;
                                     background: row-touch.has-hover ? Theme.surface : transparent;
 
                                     row-touch := TouchArea {
-                                        clicked => { root.contacts-call-entry(c.phone); }
+                                        clicked => {
+                                            if (root.contacts-confirm-row != idx) {
+                                                root.contacts-call-entry(c.phone);
+                                            }
+                                        }
                                     }
 
                                     HorizontalLayout {
                                         padding-left: 10px;
                                         padding-right: 10px;
-                                        spacing: 10px;
+                                        spacing: 8px;
 
                                         VerticalLayout {
                                             alignment: center;
@@ -1132,7 +1171,7 @@ export component AppWindow inherits Window {
                                             }
                                         }
 
-                                        VerticalLayout {
+                                        if root.contacts-confirm-row != idx : VerticalLayout {
                                             alignment: center;
                                             Rectangle {
                                                 width: 48px;
@@ -1152,6 +1191,82 @@ export component AppWindow inherits Window {
                                                 }
                                             }
                                         }
+
+                                        if root.contacts-confirm-row != idx : VerticalLayout {
+                                            alignment: center;
+                                            Rectangle {
+                                                width: 24px;
+                                                height: 26px;
+                                                border-radius: 6px;
+                                                background: del-touch.has-hover ? Theme.err-red : transparent;
+                                                del-touch := TouchArea {
+                                                    enabled: !root.contacts-busy;
+                                                    clicked => {
+                                                        root.contacts-confirm-delete = false;
+                                                        root.contacts-confirm-row = idx;
+                                                    }
+                                                }
+                                                Text {
+                                                    text: "×";
+                                                    color: del-touch.has-hover ? white : Theme.text-muted;
+                                                    font-size: 14px;
+                                                    font-weight: 700;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+
+                                        if root.contacts-confirm-row == idx : HorizontalLayout {
+                                            alignment: center;
+                                            spacing: 4px;
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Rectangle {
+                                                    width: 50px;
+                                                    height: 26px;
+                                                    border-radius: 6px;
+                                                    background: cdel-touch.has-hover ? Theme.err-red-hover : Theme.err-red;
+                                                    cdel-touch := TouchArea {
+                                                        enabled: !root.contacts-busy;
+                                                        clicked => {
+                                                            root.contacts-confirm-row = -1;
+                                                            root.contacts-delete-entry(c.name, c.phone, c.label);
+                                                        }
+                                                    }
+                                                    Text {
+                                                        text: "Delete";
+                                                        color: white;
+                                                        font-size: 10px;
+                                                        font-weight: 700;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Rectangle {
+                                                    width: 44px;
+                                                    height: 26px;
+                                                    border-radius: 6px;
+                                                    background: ccan-touch.has-hover ? Theme.accent : transparent;
+                                                    border-width: 1px;
+                                                    border-color: Theme.accent;
+                                                    ccan-touch := TouchArea {
+                                                        clicked => { root.contacts-confirm-row = -1; }
+                                                    }
+                                                    Text {
+                                                        text: "Cancel";
+                                                        color: Theme.text-muted;
+                                                        font-size: 10px;
+                                                        font-weight: 600;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
 
                                     // Bottom row divider
@@ -1167,10 +1282,19 @@ export component AppWindow inherits Window {
                         }
                     }
 
+                    if root.contacts-error != "" : Text {
+                        text: root.contacts-error;
+                        color: Theme.err-red;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+
                     HorizontalLayout {
                         spacing: 8px;
                         Text {
-                            text: "\{root.contacts-total} contacts · \{root.contacts-store-path}";
+                            text: root.contacts-total == 1
+                                ? "1 contact · \{root.contacts-store-path}"
+                                : "\{root.contacts-total} contacts · \{root.contacts-store-path}";
                             color: Theme.text-muted;
                             font-size: 10px;
                             vertical-alignment: center;
@@ -1180,7 +1304,11 @@ export component AppWindow inherits Window {
                         if !root.contacts-confirm-delete : Rectangle {
                             height: 22px;
                             TouchArea {
-                                clicked => { root.contacts-confirm-delete = true; }
+                                enabled: !root.contacts-busy;
+                                clicked => {
+                                    root.contacts-confirm-row = -1;
+                                    root.contacts-confirm-delete = true;
+                                }
                             }
                             Text {
                                 text: "Delete all";
@@ -1354,6 +1482,89 @@ export component AppWindow inherits Window {
                             wrap: word-wrap;
                         }
 
+                        if !root.contacts-locked && root.contacts-total > 0 : VerticalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: "IMPORT MODE";
+                                color: Theme.text-muted;
+                                font-size: 10px;
+                                font-weight: 700;
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    background: Theme.surface;
+                                    border-radius: 6px;
+                                    border-width: root.import-merge ? 2px : 1px;
+                                    border-color: root.import-merge ? Theme.info-blue : Theme.accent;
+                                    TouchArea {
+                                        enabled: !root.contacts-busy;
+                                        clicked => { root.import-merge = true; }
+                                    }
+                                    VerticalLayout {
+                                        padding: 8px;
+                                        spacing: 1px;
+                                        Text {
+                                            text: "Merge with existing";
+                                            color: Theme.text-primary;
+                                            font-size: 11px;
+                                            font-weight: 600;
+                                        }
+                                        Text {
+                                            text: "Keep manual entries & skip duplicates";
+                                            color: Theme.text-muted;
+                                            font-size: 10px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    background: Theme.surface;
+                                    border-radius: 6px;
+                                    border-width: !root.import-merge ? 2px : 1px;
+                                    border-color: !root.import-merge ? Theme.info-blue : Theme.accent;
+                                    TouchArea {
+                                        enabled: !root.contacts-busy;
+                                        clicked => { root.import-merge = false; }
+                                    }
+                                    VerticalLayout {
+                                        padding: 8px;
+                                        spacing: 1px;
+                                        Text {
+                                            text: "Replace all";
+                                            color: Theme.text-primary;
+                                            font-size: 11px;
+                                            font-weight: 600;
+                                        }
+                                        Text {
+                                            text: "Overwrite current \{root.contacts-total} contacts";
+                                            color: Theme.text-muted;
+                                            font-size: 10px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.contacts-locked : Rectangle {
+                            background: Theme.incoming-bg;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: Theme.warn-yellow;
+                            HorizontalLayout {
+                                padding: 8px;
+                                Text {
+                                    text: "Contacts are locked. Unlock first to merge with existing entries, or continue to replace the locked store.";
+                                    color: Theme.warn-yellow;
+                                    font-size: 11px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
                         Text {
                             text: "STORAGE PROTECTION";
                             color: Theme.text-muted;
@@ -1479,6 +1690,253 @@ export component AppWindow inherits Window {
                                 primary: true;
                                 enabled: !root.contacts-busy && root.import-has-file;
                                 clicked => { root.contacts-submit-import(); }
+                            }
+                        }
+                    }
+                }
+
+                // ── Mode 5: Add Contact panel ────────────────────────────
+                if root.contacts-view-mode == 5 : Rectangle {
+                    background: Theme.input-bg;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Theme.accent;
+
+                    VerticalBox {
+                        padding: 12px;
+                        spacing: 10px;
+
+                        HorizontalLayout {
+                            Text {
+                                text: "Add Contact";
+                                color: Theme.text-primary;
+                                font-size: 13px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            Rectangle {
+                                height: 20px;
+                                TouchArea {
+                                    enabled: !root.contacts-busy;
+                                    clicked => { root.contacts-cancel-add(); }
+                                }
+                                Text {
+                                    text: "Cancel";
+                                    color: Theme.text-muted;
+                                    font-size: 11px;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        // Name row
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: "Name";
+                                color: Theme.text-muted;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                                min-width: 48px;
+                            }
+                            LineEdit {
+                                text <=> root.add-name;
+                                placeholder-text: "e.g. Mom, Priya Nair";
+                                enabled: !root.contacts-busy;
+                                horizontal-stretch: 1;
+                                accepted => {
+                                    if (!root.contacts-busy && root.add-name != "" && root.add-phone != "") {
+                                        root.contacts-submit-add();
+                                    }
+                                }
+                            }
+                        }
+
+                        // Phone row
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: "Phone";
+                                color: Theme.text-muted;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                                min-width: 48px;
+                            }
+                            LineEdit {
+                                text <=> root.add-phone;
+                                placeholder-text: "e.g. +91 98201 55432";
+                                enabled: !root.contacts-busy;
+                                horizontal-stretch: 1;
+                                accepted => {
+                                    if (!root.contacts-busy && root.add-name != "" && root.add-phone != "") {
+                                        root.contacts-submit-add();
+                                    }
+                                }
+                            }
+                        }
+
+                        // Label row + quick chips
+                        VerticalLayout {
+                            spacing: 5px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: "Label";
+                                    color: Theme.text-muted;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                    min-width: 48px;
+                                }
+                                LineEdit {
+                                    text <=> root.add-label;
+                                    placeholder-text: "Optional (Mobile, Home, Work...)";
+                                    enabled: !root.contacts-busy;
+                                    horizontal-stretch: 1;
+                                    accepted => {
+                                        if (!root.contacts-busy && root.add-name != "" && root.add-phone != "") {
+                                            root.contacts-submit-add();
+                                        }
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                padding-left: 56px;
+                                spacing: 6px;
+                                alignment: start;
+                                for chip in ["Mobile", "Home", "Work"] : Rectangle {
+                                    height: 20px;
+                                    border-radius: 10px;
+                                    background: root.add-label == chip ? Theme.info-blue : (chip-touch.has-hover ? Theme.accent : Theme.surface);
+                                    border-width: 1px;
+                                    border-color: root.add-label == chip ? Theme.info-blue : Theme.accent;
+                                    chip-touch := TouchArea {
+                                        enabled: !root.contacts-busy;
+                                        clicked => {
+                                            root.add-label = root.add-label == chip ? "" : chip;
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 8px;
+                                        Text {
+                                            text: chip;
+                                            color: root.add-label == chip ? #0d1117 : Theme.text-muted;
+                                            font-size: 10px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Storage protection picker (only when creating a brand new store)
+                        if root.add-needs-enc-mode : VerticalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: "STORAGE PROTECTION";
+                                color: Theme.text-muted;
+                                font-size: 10px;
+                                font-weight: 700;
+                            }
+                            Rectangle {
+                                background: Theme.surface;
+                                border-radius: 6px;
+                                border-width: root.add-enc-mode == 0 ? 2px : 1px;
+                                border-color: root.add-enc-mode == 0 ? Theme.info-blue : Theme.accent;
+                                TouchArea {
+                                    enabled: !root.contacts-busy;
+                                    clicked => {
+                                        root.add-enc-mode = 0;
+                                        root.contacts-error = "";
+                                    }
+                                }
+                                VerticalLayout {
+                                    padding: 8px;
+                                    spacing: 1px;
+                                    Text {
+                                        text: "Windows Account (DPAPI) — Recommended";
+                                        color: Theme.text-primary;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                    }
+                                    Text {
+                                        text: "Encrypted at rest in %LOCALAPPDATA%\\jVoIP-rs\\contacts.enc. Unlocks automatically.";
+                                        color: Theme.text-muted;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                            Rectangle {
+                                background: Theme.surface;
+                                border-radius: 6px;
+                                border-width: root.add-enc-mode == 1 ? 2px : 1px;
+                                border-color: root.add-enc-mode == 1 ? Theme.info-blue : Theme.accent;
+                                TouchArea {
+                                    enabled: !root.contacts-busy;
+                                    clicked => {
+                                        root.add-enc-mode = 1;
+                                        root.contacts-error = "";
+                                    }
+                                }
+                                VerticalLayout {
+                                    padding: 8px;
+                                    spacing: 1px;
+                                    Text {
+                                        text: "Passphrase-locked (Argon2id)";
+                                        color: Theme.text-primary;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                    }
+                                    Text {
+                                        text: "Prompts for your passphrase when unlocking Contacts (min 6 characters).";
+                                        color: Theme.text-muted;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                            if root.add-enc-mode == 1 : HorizontalLayout {
+                                spacing: 6px;
+                                LineEdit {
+                                    text <=> root.add-passphrase;
+                                    placeholder-text: "New passphrase...";
+                                    input-type: password;
+                                    enabled: !root.contacts-busy;
+                                    horizontal-stretch: 1;
+                                }
+                                LineEdit {
+                                    text <=> root.add-passphrase-confirm;
+                                    placeholder-text: "Confirm passphrase...";
+                                    input-type: password;
+                                    enabled: !root.contacts-busy;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                        }
+
+                        if root.contacts-error != "" : Text {
+                            text: root.contacts-error;
+                            color: Theme.err-red;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+
+                        HorizontalLayout {
+                            alignment: end;
+                            spacing: 8px;
+                            CompactButton {
+                                label: "Cancel";
+                                enabled: !root.contacts-busy;
+                                clicked => { root.contacts-cancel-add(); }
+                            }
+                            CompactButton {
+                                label: root.contacts-busy ? "Saving..." : "Save Contact";
+                                primary: true;
+                                enabled: !root.contacts-busy && root.add-name != "" && root.add-phone != "";
+                                clicked => { root.contacts-submit-add(); }
                             }
                         }
                     }

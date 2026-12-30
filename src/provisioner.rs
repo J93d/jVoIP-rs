@@ -10,7 +10,7 @@ use quick_xml::reader::Reader;
 use quick_xml::XmlVersion;
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 use crate::config::SipConfig;
@@ -19,6 +19,23 @@ use crate::crypto::{default_client_mac, default_client_uuid, mac_to_uuid, DEFAUL
 pub const ROUTER_DEFAULT_IP: &str = "192.168.29.1";
 const ROUTER_HTTP_PORT: u16 = 8080;
 const ROUTER_HTTPS_IMS_PORT: u16 = 8443;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024; // 2 MiB safety cap
+
+/// Validate and normalize a user-entered router IP/hostname (blocks CRLF/whitespace/path chars).
+pub fn normalize_router_host(raw: &str) -> Result<String> {
+    let host = raw.trim();
+    if host.is_empty() {
+        return Ok(ROUTER_DEFAULT_IP.to_string());
+    }
+    if host
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | '@' | '\r' | '\n'))
+    {
+        return Err(anyhow!("Invalid router address: '{}'", host));
+    }
+    Ok(host.to_string())
+}
 
 /// Session state captured from the initial OTP trigger response (`Set-Cookie`)
 /// so the subsequent OTP verification request reuses the router's cookie instead
@@ -107,7 +124,8 @@ impl HttpResponse {
 
 /// Check Jio router voice service status via http://<ip>:8080/request_account
 pub async fn check_router_status(router_ip: &str) -> Result<serde_json::Value> {
-    let url = format!("http://{}:{}/request_account", router_ip, ROUTER_HTTP_PORT);
+    let host = normalize_router_host(router_ip)?;
+    let url = format!("http://{}:{}/request_account", host, ROUTER_HTTP_PORT);
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
         .build()?;
@@ -209,9 +227,42 @@ fn is_http_response_complete(buf: &[u8]) -> bool {
         return body.len() >= cl;
     }
     if is_chunked {
-        return body.ends_with(b"0\r\n\r\n") || body.ends_with(b"0\n\n");
+        return is_chunked_body_complete(body);
     }
     false
+}
+
+/// Properly parse chunk sizes to detect the terminating zero-length chunk,
+/// avoiding false positives when a payload happens to contain `0\r\n\r\n`.
+fn is_chunked_body_complete(body: &[u8]) -> bool {
+    let mut pos = 0;
+    loop {
+        let rest = &body[pos..];
+        let Some(line_end) = rest.windows(2).position(|w| w == b"\r\n") else {
+            return false;
+        };
+        let size_line = String::from_utf8_lossy(&rest[..line_end]);
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
+            return false;
+        };
+        pos += line_end + 2;
+        if chunk_len == 0 {
+            // Terminating empty line (or end of trailers)
+            let tail = &body[pos..];
+            return tail.starts_with(b"\r\n")
+                || tail.starts_with(b"\n")
+                || tail.windows(4).any(|w| w == b"\r\n\r\n");
+        }
+        if pos.saturating_add(chunk_len).saturating_add(2) > body.len() {
+            return false;
+        }
+        pos += chunk_len;
+        if body.get(pos..pos + 2) != Some(b"\r\n") {
+            return false;
+        }
+        pos += 2;
+    }
 }
 
 /// Summarize response headers for diagnostic logging (masks cookie values).
@@ -337,11 +388,17 @@ fn raw_tls_get_blocking(
         .build()
         .context("TLS connector build")?;
 
-    let stream = TcpStream::connect((host, port)).context("TCP connect")?;
+    let host = normalize_router_host(host)?;
+    let addr: SocketAddr = (host.as_str(), port)
+        .to_socket_addrs()
+        .context("Resolving router address")?
+        .next()
+        .ok_or_else(|| anyhow!("Could not resolve router address: {}:{}", host, port))?;
+    let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).context("TCP connect")?;
     stream.set_read_timeout(Some(Duration::from_secs(8)))?;
     stream.set_write_timeout(Some(Duration::from_secs(8)))?;
 
-    let mut tls_stream = connector.connect(host, stream).context("TLS handshake")?;
+    let mut tls_stream = connector.connect(&host, stream).context("TLS handshake")?;
 
     let cookie_line = match cookie.filter(|s| !s.trim().is_empty()) {
         Some(c) => format!("Cookie: {}\r\n", c),
@@ -367,6 +424,12 @@ fn raw_tls_get_blocking(
         match tls_stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
+                if buf.len().saturating_add(n) > MAX_HTTP_RESPONSE_BYTES {
+                    return Err(anyhow!(
+                        "Router response exceeded safety limit ({} bytes)",
+                        MAX_HTTP_RESPONSE_BYTES
+                    ));
+                }
                 buf.extend_from_slice(&chunk[..n]);
                 if is_http_response_complete(&buf) {
                     break;
@@ -651,9 +714,8 @@ fn parse_config_from_xml(
 
     let cfg = build_sip_config(&params, router_ip, mac, msisdn_hint);
     log::info!(
-        "[*] Built SipConfig:\n  username={}\n  password={}\n  realm={}\n  proxy={}:{}\n  domain={}\n  public_id={}\n  private_id={}\n  router_ip={}\n  client_mac={}\n  msisdn={}\n  uuid_value={}",
+        "[*] Built SipConfig:\n  username={}\n  password=<redacted>\n  realm={}\n  proxy={}:{}\n  domain={}\n  public_id={}\n  private_id={}\n  router_ip={}\n  client_mac={}\n  msisdn={}\n  uuid_value={}",
         cfg.username,
-        cfg.password,
         cfg.realm,
         cfg.proxy,
         cfg.proxy_port,
@@ -682,6 +744,8 @@ pub async fn provision_zero_otp(
     router_ip: &str,
     progress: impl Fn(String) + Send + Sync + 'static,
 ) -> Result<SipConfig> {
+    let router_ip = normalize_router_host(router_ip)?;
+    let router_ip = router_ip.as_str();
     let mac = default_client_mac();
     progress(format!("[*] Generated client MAC: {}", mac));
 
@@ -728,6 +792,8 @@ pub async fn trigger_otp(
     router_ip: &str,
     progress: impl Fn(String) + Send + Sync + 'static,
 ) -> Result<OtpTriggerResult> {
+    let router_ip = normalize_router_host(router_ip)?;
+    let router_ip = router_ip.as_str();
     let mac = default_client_mac();
     progress(format!("[*] Generated client MAC: {}", mac));
 

@@ -1,10 +1,19 @@
 import { Button, VerticalBox, HorizontalBox, LineEdit, ScrollView, ComboBox, Palette } from "std-widgets.slint";
 
+// ─── Data models ─────────────────────────────────────────────────────────────
+export struct ContactItem {
+    name: string,
+    phone: string,
+    label: string,
+    initials: string,
+}
+
 // ─── Colour palette (adapts to OS dark/light theme) ─────────────────────────
 global Theme {
     out property <bool>  is-dark:         Palette.color-scheme != ColorScheme.light;
     out property <color> bg:              is-dark ? #1a1a2e : #f4f6fa;
     out property <color> surface:         is-dark ? #16213e : #ffffff;
+    out property <color> input-bg:        is-dark ? #10172b : #f8fafc;
     out property <color> accent:          is-dark ? #0f3460 : #d0d8e4;
     out property <color> highlight:       #e94560;
     out property <color> text-primary:    is-dark ? #eaeaea : #1a202c;
@@ -71,6 +80,89 @@ component DigitButton inherits Rectangle {
     }
 }
 
+// ─── Segmented tab button ────────────────────────────────────────────────────
+component TabButton inherits Rectangle {
+    in property <string> label;
+    in property <bool>   active: false;
+    in property <bool>   show-dot: false;
+    in property <color>  dot-color: Theme.warn-yellow;
+    callback clicked();
+
+    height: 32px;
+    border-radius: 6px;
+    background: root.active ? Theme.accent : (touch.has-hover ? Theme.input-bg : transparent);
+    animate background { duration: 150ms; }
+
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        alignment: center;
+        spacing: 6px;
+        Text {
+            text: root.label;
+            color: root.active ? Theme.text-primary : Theme.text-muted;
+            font-size: 12px;
+            font-weight: root.active ? 700 : 600;
+            vertical-alignment: center;
+        }
+        if root.show-dot : VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 7px;
+                height: 7px;
+                border-radius: 4px;
+                background: root.dot-color;
+            }
+        }
+    }
+}
+
+// ─── Compact button (matches HTML mockup sizing) ─────────────────────────────
+component CompactButton inherits Rectangle {
+    in property <string> label;
+    in property <bool>   primary: false;
+    in property <bool>   enabled: true;
+    callback clicked();
+
+    height: 26px;
+    min-width: label-layout.preferred-width;
+    preferred-width: label-layout.preferred-width;
+    horizontal-stretch: 0;
+    border-radius: 6px;
+    background: !root.enabled
+        ? Theme.disabled-bg
+        : root.primary
+            ? (touch.has-hover ? #d83b56 : Theme.highlight)
+            : (touch.has-hover ? Theme.input-bg : Theme.accent);
+    border-width: root.primary || !root.enabled ? 0px : 1px;
+    border-color: Theme.accent;
+    animate background { duration: 120ms; }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+
+    label-layout := HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 11px;
+        alignment: center;
+        Text {
+            text: root.label;
+            color: !root.enabled
+                ? Theme.disabled-text
+                : root.primary
+                    ? white
+                    : Theme.text-primary;
+            font-size: 11px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+}
+
 // ─── Log area ─────────────────────────────────────────────────────────────────
 component LogArea inherits Rectangle {
     in property <string> log-text: "";
@@ -120,12 +212,13 @@ export component AppWindow inherits Window {
     background: Theme.bg;
 
     // ── Exposed state properties ──────────────────────────────────────────
-    in-out property <string> app-version:      "0.2.1";
+    in-out property <string> app-version:      "0.3.0";
     in-out property <string> router-ip:        "192.168.29.1";
     in-out property <string> otp-value:        "";
     in-out property <string> dial-number:      "";
     in-out property <string> landline-number:  "Not Provisioned";
     in-out property <string> incoming-caller:  "";
+    in-out property <string> incoming-caller-name: "";
     in-out property <string> log-text:         "Welcome! Start by auto-provisioning credentials.\n";
     // 0=offline, 1=registering, 2=online, 3=in-call, 4=ringing (incoming)
     in-out property <int>    sip-state:        0;
@@ -141,6 +234,33 @@ export component AppWindow inherits Window {
     in-out property <string> selected-mic:     "System Default";
     in-out property <string> selected-speaker: "System Default";
     in-out property <bool>   mic-muted:        false;
+
+    // ── Tabs & Contacts state properties ──────────────────────────────────
+    // 0=Dialer, 1=Contacts, 2=Setup
+    in-out property <int>    active-tab:          0;
+    // 0=empty, 1=unlocked-dpapi, 2=unlocked-pass, 3=locked, 4=import
+    in-out property <int>    contacts-view-mode:  0;
+    in-out property <bool>   contacts-info-open:  false;
+    in-out property <bool>   contacts-url-copied: false;
+    in-out property <bool>   contacts-locked:     false;
+    in-out property <bool>   contacts-busy:       false;
+    in-out property <bool>   contacts-confirm-delete: false;
+    in-out property <string> contacts-search:     "";
+    in-out property <string> contacts-error:      "";
+    in-out property <string> contacts-notice:     "";
+    in-out property <string> contacts-store-path: "%LOCALAPPDATA%\\jVoIP-rs\\contacts.enc";
+    in-out property <int>    contacts-total:      0;
+    in-out property <[ContactItem]> contacts-list: [];
+    in-out property <[ContactItem]> dial-suggestions: [];
+    // Import dialog fields
+    in-out property <string> import-file-name:    "No file selected";
+    in-out property <bool>   import-has-file:     false;
+    // 0=DPAPI, 1=Passphrase
+    in-out property <int>    import-enc-mode:     0;
+    in-out property <string> import-passphrase:   "";
+    in-out property <string> import-passphrase-confirm: "";
+    // Unlock field
+    in-out property <string> unlock-passphrase:   "";
 
     // ── Callbacks ─────────────────────────────────────────────────────────
     callback provision-zero-otp(string);
@@ -160,6 +280,21 @@ export component AppWindow inherits Window {
     callback select-mic(string);
     callback select-speaker(string);
     callback toggle-mute();
+
+    // ── Contacts callbacks ────────────────────────────────────────────────
+    callback contacts-search-changed(string);
+    callback dial-input-changed(string);
+    callback contacts-browse-csv();
+    callback contacts-open-import();
+    callback contacts-cancel-import();
+    callback contacts-submit-import();
+    callback contacts-unlock(string);
+    callback contacts-lock();
+    callback contacts-delete-all();
+    callback contacts-call-entry(string);
+    callback contacts-pick-suggestion(string);
+    callback contacts-copy-url();
+    callback contacts-open-url();
 
     // ── Computed helpers ──────────────────────────────────────────────────
     property <color> status-color:
@@ -192,6 +327,20 @@ export component AppWindow inherits Window {
         root.provision-state == 4    ? "Provisioned" :
                                        "Offline";
 
+    property <string> contacts-badge-text:
+        root.contacts-view-mode == 1 ? "DPAPI · Encrypted" :
+        root.contacts-view-mode == 2 ? "Passphrase · Unlocked" :
+        root.contacts-view-mode == 3 ? "Locked" :
+        root.contacts-view-mode == 4 ? "Import CSV" :
+                                       "Empty";
+
+    property <color> contacts-badge-color:
+        root.contacts-view-mode == 1 ? Theme.ok-green :
+        root.contacts-view-mode == 2 ? Theme.info-blue :
+        root.contacts-view-mode == 3 ? Theme.warn-yellow :
+        root.contacts-view-mode == 4 ? Theme.info-blue :
+                                       Theme.text-muted;
+
     // ── Root scrollable layout ────────────────────────────────────────────
     app-sv := ScrollView {
         width: root.width;
@@ -208,6 +357,7 @@ export component AppWindow inherits Window {
 
         // ── Title bar ────────────────────────────────────────────────────
         HorizontalBox {
+            padding: 0px;
             spacing: 10px;
             alignment: start;
 
@@ -285,211 +435,51 @@ export component AppWindow inherits Window {
             }
         }
 
-        // Landline number display
+        // ── Landline + Connect/Disconnect compact bar ────────────────────
         Rectangle {
             background: Theme.surface;
             border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.accent;
             HorizontalBox {
-                padding-top: 8px;
-                padding-bottom: 8px;
+                padding-top: 7px;
+                padding-bottom: 7px;
                 padding-left: 14px;
-                padding-right: 14px;
+                padding-right: 10px;
                 spacing: 8px;
-                Text { text: "Landline:"; color: Theme.text-muted; font-size: 13px; }
+                Text {
+                    text: "Landline:";
+                    color: Theme.text-muted;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
                 Text {
                     text: root.landline-number;
                     color: Theme.text-primary;
-                    font-size: 14px;
+                    font-size: 13px;
                     font-weight: 600;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
                 }
-            }
-        }
-
-        // ── Provisioning panel ───────────────────────────────────────────
-        Rectangle {
-            background: Theme.surface;
-            border-radius: 10px;
-            border-width: 1px;
-            border-color: Theme.accent;
-
-            VerticalBox {
-                padding: 12px;
-                spacing: 8px;
-
-                Text {
-                    text: "PROVISIONING";
-                    color: Theme.text-muted;
-                    font-size: 11px;
-                    font-weight: 700;
-                }
-
-                HorizontalBox {
-                    spacing: 8px;
-                    Text {
-                        text: "Router IP";
-                        color: Theme.text-muted;
-                        font-size: 12px;
-                        vertical-alignment: center;
-                        min-width: 68px;
-                    }
-                    LineEdit {
-                        text <=> root.router-ip;
-                        placeholder-text: "192.168.29.1";
-                        enabled: !root.busy;
-                        horizontal-stretch: 1;
-                        edited => {
-                            root.router-check-state = 0;
-                            if (root.provision-state == 3 || root.provision-state == 4 || root.provision-state == 5) {
-                                root.provision-state = 0;
+                VerticalLayout {
+                    alignment: center;
+                    CompactButton {
+                        label: root.sip-state == 0 ? "Connect" : "Disconnect";
+                        primary: root.sip-state == 0;
+                        enabled: root.has-config && !root.busy;
+                        clicked => {
+                            if (root.sip-state == 0) {
+                                root.connect-sip();
+                            } else {
+                                root.disconnect-sip();
                             }
                         }
                     }
-                    Button {
-                        text: root.router-check-state == 1 ? "Checking..." : "Check";
-                        enabled: !root.busy;
-                        clicked => { root.check-router(root.router-ip); }
-                    }
-                }
-
-                HorizontalBox {
-                    spacing: 8px;
-                    Button {
-                        text: "Auto-Provision (Zero-OTP)";
-                        primary: true;
-                        enabled: !root.busy;
-                        horizontal-stretch: 1;
-                        clicked => { root.provision-zero-otp(root.router-ip); }
-                    }
-                    Button {
-                        text: "SMS OTP";
-                        enabled: !root.busy;
-                        clicked => {
-                            root.request-otp(root.router-ip);
-                        }
-                    }
-                }
-
-                if root.otp-visible : HorizontalBox {
-                    spacing: 8px;
-                    Text {
-                        text: "OTP";
-                        color: Theme.text-muted;
-                        font-size: 12px;
-                        vertical-alignment: center;
-                        min-width: 68px;
-                    }
-                    LineEdit {
-                        text <=> root.otp-value;
-                        placeholder-text: "Enter OTP...";
-                        enabled: !root.busy;
-                        horizontal-stretch: 1;
-                        accepted => {
-                            if (!root.busy && root.otp-value != "") {
-                                root.provision-with-otp(root.router-ip, root.otp-value);
-                            }
-                        }
-                    }
-                    Button {
-                        text: "Submit OTP";
-                        primary: true;
-                        enabled: !root.busy && root.otp-value != "";
-                        clicked => {
-                            root.provision-with-otp(root.router-ip, root.otp-value);
-                        }
-                    }
                 }
             }
         }
 
-        // ── SIP Connect/Disconnect ───────────────────────────────────────
-        HorizontalBox {
-            spacing: 8px;
-            Button {
-                text: root.sip-state == 0 ? "Connect" : "Disconnect";
-                primary: root.sip-state == 0;
-                enabled: root.has-config && !root.busy;
-                horizontal-stretch: 1;
-                clicked => {
-                    if (root.sip-state == 0) {
-                        root.connect-sip();
-                    } else {
-                        root.disconnect-sip();
-                    }
-                }
-            }
-        }
-
-        // ── Audio devices panel ──────────────────────────────────────────
-        Rectangle {
-            background: Theme.surface;
-            border-radius: 10px;
-            border-width: 1px;
-            border-color: Theme.accent;
-
-            VerticalBox {
-                padding: 12px;
-                spacing: 8px;
-
-                HorizontalBox {
-                    padding: 0px;
-                    spacing: 8px;
-                    Text {
-                        text: "AUDIO";
-                        color: Theme.text-muted;
-                        font-size: 11px;
-                        font-weight: 700;
-                        vertical-alignment: center;
-                    }
-                    Rectangle { horizontal-stretch: 1; }
-                    Button {
-                        text: root.mic-muted ? "Unmute" : "Mute";
-                        clicked => { root.toggle-mute(); }
-                    }
-                    Button {
-                        text: "Refresh";
-                        clicked => { root.refresh-audio-devices(); }
-                    }
-                }
-
-                HorizontalBox {
-                    padding: 0px;
-                    spacing: 8px;
-                    Text {
-                        text: "Mic";
-                        color: Theme.text-muted;
-                        font-size: 12px;
-                        vertical-alignment: center;
-                        min-width: 58px;
-                    }
-                    ComboBox {
-                        model: root.mic-devices;
-                        current-value <=> root.selected-mic;
-                        horizontal-stretch: 1;
-                        selected(val) => { root.select-mic(val); }
-                    }
-                }
-
-                HorizontalBox {
-                    padding: 0px;
-                    spacing: 8px;
-                    Text {
-                        text: "Speaker";
-                        color: Theme.text-muted;
-                        font-size: 12px;
-                        vertical-alignment: center;
-                        min-width: 58px;
-                    }
-                    ComboBox {
-                        model: root.speaker-devices;
-                        current-value <=> root.selected-speaker;
-                        horizontal-stretch: 1;
-                        selected(val) => { root.select-speaker(val); }
-                    }
-                }
-            }
-        }
-
-        // ── Incoming call banner ─────────────────────────────────────────
+        // ── Incoming call banner (pinned above tabs) ─────────────────────
         if root.sip-state == 4 : Rectangle {
             background: Theme.incoming-bg;
             border-radius: 10px;
@@ -507,15 +497,31 @@ export component AppWindow inherits Window {
                     font-weight: 700;
                     horizontal-alignment: center;
                 }
-                Text {
-                    text: root.incoming-caller != "" ? root.incoming-caller : "Unknown";
-                    color: Theme.text-primary;
-                    font-size: 20px;
-                    font-weight: 700;
-                    horizontal-alignment: center;
+                VerticalLayout {
+                    spacing: 2px;
+                    Text {
+                        text: root.incoming-caller-name != "" ? root.incoming-caller-name : (root.incoming-caller != "" ? root.incoming-caller : "Unknown");
+                        color: Theme.text-primary;
+                        font-size: 20px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                    }
+                    if root.incoming-caller-name != "" : Text {
+                        text: root.incoming-caller;
+                        color: Theme.text-muted;
+                        font-size: 12px;
+                        horizontal-alignment: center;
+                    }
+                    if root.incoming-caller-name == "" && root.contacts-locked : Text {
+                        text: "Contacts locked — unlock to see caller name";
+                        color: Theme.text-muted;
+                        font-size: 11px;
+                        horizontal-alignment: center;
+                    }
                 }
 
                 HorizontalBox {
+                    padding: 0px;
                     spacing: 10px;
 
                     Rectangle {
@@ -561,8 +567,43 @@ export component AppWindow inherits Window {
             }
         }
 
-        // ── Dialpad panel ────────────────────────────────────────────────
+        // ── Segmented tab bar ────────────────────────────────────────────
         Rectangle {
+            background: Theme.surface;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.accent;
+
+            HorizontalLayout {
+                padding: 4px;
+                spacing: 4px;
+                TabButton {
+                    label: "Dialer";
+                    active: root.active-tab == 0;
+                    horizontal-stretch: 1;
+                    clicked => { root.active-tab = 0; }
+                }
+                TabButton {
+                    label: root.contacts-locked ? "Contacts (Locked)" : "Contacts";
+                    active: root.active-tab == 1;
+                    show-dot: root.contacts-locked;
+                    dot-color: Theme.warn-yellow;
+                    horizontal-stretch: 1;
+                    clicked => { root.active-tab = 1; }
+                }
+                TabButton {
+                    label: "Setup";
+                    active: root.active-tab == 2;
+                    horizontal-stretch: 1;
+                    clicked => { root.active-tab = 2; }
+                }
+            }
+        }
+
+        // ═════════════════════════════════════════════════════════════════
+        // TAB 0: DIALER
+        // ═════════════════════════════════════════════════════════════════
+        if root.active-tab == 0 : Rectangle {
             background: Theme.surface;
             border-radius: 10px;
             border-width: 1px;
@@ -572,21 +613,39 @@ export component AppWindow inherits Window {
                 padding: 12px;
                 spacing: 8px;
 
-                Text {
-                    text: "DIALER";
-                    color: Theme.text-muted;
-                    font-size: 11px;
-                    font-weight: 700;
+                HorizontalLayout {
+                    Text {
+                        text: "DIALER";
+                        color: Theme.text-muted;
+                        font-size: 11px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    if root.contacts-locked : Text {
+                        text: "Contacts locked";
+                        color: Theme.warn-yellow;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                    }
+                    if !root.contacts-locked && root.dial-suggestions.length > 0 : Text {
+                        text: root.dial-suggestions.length == 1 ? "1 match" : "\{root.dial-suggestions.length} matches";
+                        color: Theme.info-blue;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                    }
                 }
 
                 // Number display row
                 HorizontalBox {
+                    padding: 0px;
                     spacing: 4px;
                     LineEdit {
                         text <=> root.dial-number;
-                        placeholder-text: "Enter number...";
-                        font-size: 20px;
+                        placeholder-text: "Enter number or name...";
+                        font-size: 18px;
                         horizontal-stretch: 1;
+                        edited(t) => { root.dial-input-changed(t); }
                         accepted => {
                             if (root.sip-state == 2 && root.dial-number != "") {
                                 root.dial(root.dial-number);
@@ -605,26 +664,69 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // Digit rows — using HorizontalBox rows, no col/row props
+                // Live contact suggestions dropdown
+                if root.dial-suggestions.length > 0 : Rectangle {
+                    background: Theme.input-bg;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: Theme.accent;
+                    clip: true;
+
+                    VerticalLayout {
+                        for item in root.dial-suggestions : Rectangle {
+                            height: 30px;
+                            background: sugg-touch.has-hover ? Theme.accent : transparent;
+                            sugg-touch := TouchArea {
+                                clicked => { root.contacts-pick-suggestion(item.phone); }
+                            }
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                spacing: 8px;
+                                Text {
+                                    text: item.name;
+                                    color: Theme.text-primary;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    horizontal-stretch: 1;
+                                }
+                                Text {
+                                    text: item.phone;
+                                    color: Theme.text-muted;
+                                    font-size: 11px;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Digit rows
                 HorizontalBox {
+                    padding: 0px;
                     spacing: 6px;
                     DigitButton { digit: "1"; sub-label: ""; enabled: root.sip-state >= 2; clicked(d) => { root.digit-pressed(d); } }
                     DigitButton { digit: "2"; sub-label: "ABC"; enabled: root.sip-state >= 2; clicked(d) => { root.digit-pressed(d); } }
                     DigitButton { digit: "3"; sub-label: "DEF"; enabled: root.sip-state >= 2; clicked(d) => { root.digit-pressed(d); } }
                 }
                 HorizontalBox {
+                    padding: 0px;
                     spacing: 6px;
                     DigitButton { digit: "4"; sub-label: "GHI"; enabled: root.sip-state >= 2; clicked(d) => { root.digit-pressed(d); } }
                     DigitButton { digit: "5"; sub-label: "JKL"; enabled: root.sip-state >= 2; clicked(d) => { root.digit-pressed(d); } }
                     DigitButton { digit: "6"; sub-label: "MNO"; enabled: root.sip-state >= 2; clicked(d) => { root.digit-pressed(d); } }
                 }
                 HorizontalBox {
+                    padding: 0px;
                     spacing: 6px;
                     DigitButton { digit: "7"; sub-label: "PQRS"; enabled: root.sip-state >= 2; clicked(d) => { root.digit-pressed(d); } }
                     DigitButton { digit: "8"; sub-label: "TUV"; enabled: root.sip-state >= 2; clicked(d) => { root.digit-pressed(d); } }
                     DigitButton { digit: "9"; sub-label: "WXYZ"; enabled: root.sip-state >= 2; clicked(d) => { root.digit-pressed(d); } }
                 }
                 HorizontalBox {
+                    padding: 0px;
                     spacing: 6px;
                     DigitButton { digit: "*"; sub-label: ""; enabled: root.sip-state >= 2; clicked(d) => { root.digit-pressed(d); } }
                     DigitButton { digit: "0"; sub-label: "+"; enabled: root.sip-state >= 2; clicked(d) => { root.digit-pressed(d); } }
@@ -633,9 +735,9 @@ export component AppWindow inherits Window {
 
                 // Call / Hangup buttons
                 HorizontalBox {
+                    padding: 0px;
                     spacing: 10px;
 
-                    // Call button
                     Rectangle {
                         border-radius: 8px;
                         background: !(root.sip-state == 2 && root.dial-number != "") ? Theme.disabled-bg : (call-touch.has-hover ? Theme.ok-green-hover : Theme.ok-green);
@@ -657,7 +759,6 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    // Hang up button
                     Rectangle {
                         border-radius: 8px;
                         background: root.sip-state != 3 ? Theme.disabled-bg : (hup-touch.has-hover ? Theme.err-red-hover : Theme.err-red);
@@ -682,24 +783,899 @@ export component AppWindow inherits Window {
             }
         }
 
-        // ── Log panel ────────────────────────────────────────────────────
-        Rectangle {
+        // ═════════════════════════════════════════════════════════════════
+        // TAB 1: CONTACTS
+        // ═════════════════════════════════════════════════════════════════
+        if root.active-tab == 1 : Rectangle {
             background: Theme.surface;
             border-radius: 10px;
             border-width: 1px;
             border-color: Theme.accent;
 
             VerticalBox {
-                padding: 10px;
-                spacing: 6px;
-                Text {
-                    text: "LOG";
-                    color: Theme.text-muted;
-                    font-size: 11px;
-                    font-weight: 700;
+                padding: 12px;
+                spacing: 10px;
+
+                // Card header with badge, 'i' info button, and Import CSV button
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: "CONTACTS";
+                        color: Theme.text-muted;
+                        font-size: 11px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            border-radius: 10px;
+                            background: Theme.accent;
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                padding-top: 2px;
+                                padding-bottom: 2px;
+                                Text {
+                                    text: root.contacts-badge-text;
+                                    color: root.contacts-badge-color;
+                                    font-size: 10px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    // Circular 'i' info button
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 24px;
+                            height: 24px;
+                            border-radius: 12px;
+                            background: root.contacts-info-open ? Theme.info-blue : (info-touch.has-hover ? Theme.input-bg : Theme.accent);
+                            border-width: 1px;
+                            border-color: Theme.info-blue;
+                            info-touch := TouchArea {
+                                clicked => { root.contacts-info-open = !root.contacts-info-open; }
+                            }
+                            Text {
+                                text: "i";
+                                color: root.contacts-info-open ? #0d1117 : Theme.info-blue;
+                                font-size: 12px;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        CompactButton {
+                            label: "Import CSV";
+                            primary: true;
+                            enabled: !root.contacts-busy;
+                            clicked => { root.contacts-open-import(); }
+                        }
+                    }
                 }
-                LogArea {
-                    log-text: root.log-text;
+
+                // Expandable 'i' Info Callout
+                if root.contacts-info-open : Rectangle {
+                    background: Theme.input-bg;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Theme.info-blue;
+
+                    VerticalBox {
+                        padding: 10px;
+                        spacing: 6px;
+
+                        HorizontalLayout {
+                            Text {
+                                text: "Export from Google Contacts";
+                                color: Theme.info-blue;
+                                font-size: 12px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            Rectangle {
+                                width: 20px;
+                                height: 20px;
+                                border-radius: 4px;
+                                background: close-info-touch.has-hover ? Theme.accent : transparent;
+                                close-info-touch := TouchArea {
+                                    clicked => { root.contacts-info-open = false; }
+                                }
+                                Text {
+                                    text: "×";
+                                    color: Theme.text-muted;
+                                    font-size: 14px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Rectangle {
+                                background: Theme.surface;
+                                border-radius: 5px;
+                                border-width: 1px;
+                                border-color: Theme.accent;
+                                horizontal-stretch: 1;
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    padding-top: 4px;
+                                    padding-bottom: 4px;
+                                    Text {
+                                        text: "https://contacts.google.com";
+                                        color: Theme.text-primary;
+                                        font-size: 11px;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                CompactButton {
+                                    label: root.contacts-url-copied ? "Copied!" : "Copy URL";
+                                    clicked => { root.contacts-copy-url(); }
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                CompactButton {
+                                    label: "Open";
+                                    clicked => { root.contacts-open-url(); }
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: "1. Sign in and click Export (top-right icon).";
+                            color: Theme.text-muted;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: "2. Select Google CSV and save it to Downloads.";
+                            color: Theme.text-muted;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: "3. Click Import CSV above. Only names and phone numbers are kept; emails, notes, addresses, and birthdays are stripped automatically before encrypting.";
+                            color: Theme.text-muted;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: "4. Delete the downloaded CSV and empty the Recycle Bin.";
+                            color: Theme.text-muted;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                // Post-import reminder / status notice
+                if root.contacts-notice != "" : Rectangle {
+                    background: Theme.incoming-bg;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: Theme.warn-yellow;
+                    HorizontalLayout {
+                        padding: 8px;
+                        spacing: 6px;
+                        Text {
+                            text: root.contacts-notice;
+                            color: Theme.warn-yellow;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                        }
+                        Rectangle {
+                            width: 20px;
+                            height: 20px;
+                            border-radius: 4px;
+                            background: close-notice-touch.has-hover ? Theme.accent : transparent;
+                            close-notice-touch := TouchArea { clicked => { root.contacts-notice = ""; } }
+                            Text {
+                                text: "×";
+                                color: Theme.warn-yellow;
+                                font-size: 14px;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+
+                // ── Mode 0: Empty ────────────────────────────────────────
+                if root.contacts-view-mode == 0 : Rectangle {
+                    background: Theme.input-bg;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Theme.accent;
+
+                    VerticalBox {
+                        padding: 24px;
+                        spacing: 10px;
+                        alignment: center;
+
+                        Text {
+                            text: "No contacts imported yet";
+                            color: Theme.text-primary;
+                            font-size: 14px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                        }
+                        Text {
+                            text: "Click 'i' above for the Google Contacts export link, then import your CSV. Stored encrypted locally — never in plaintext.";
+                            color: Theme.text-muted;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                            horizontal-alignment: center;
+                        }
+                        HorizontalLayout {
+                            alignment: center;
+                            CompactButton {
+                                label: "Import contacts.csv";
+                                primary: true;
+                                clicked => { root.contacts-open-import(); }
+                            }
+                        }
+                    }
+                }
+
+                // ── Mode 1 or 2: Unlocked contact list ───────────────────
+                if root.contacts-view-mode == 1 || root.contacts-view-mode == 2 : VerticalLayout {
+                    spacing: 8px;
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        LineEdit {
+                            text <=> root.contacts-search;
+                            placeholder-text: "Search name or number...";
+                            horizontal-stretch: 1;
+                            edited(q) => { root.contacts-search-changed(q); }
+                        }
+                        if root.contacts-view-mode == 2 : VerticalLayout {
+                            alignment: center;
+                            CompactButton {
+                                label: "Lock";
+                                clicked => { root.contacts-lock(); }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        background: Theme.input-bg;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Theme.accent;
+                        min-height: 220px;
+                        preferred-height: 280px;
+                        clip: true;
+
+                        if root.contacts-list.length == 0 : Text {
+                            text: "No matching contacts.";
+                            color: Theme.text-muted;
+                            font-size: 12px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        if root.contacts-list.length > 0 : cl-sv := ScrollView {
+                            width: parent.width;
+                            height: parent.height;
+                            content-width: self.visible-width;
+                            content-height: cl-content.preferred-height;
+
+                            cl-content := VerticalLayout {
+                                width: cl-sv.visible-width;
+                                for c in root.contacts-list : Rectangle {
+                                    height: 48px;
+                                    background: row-touch.has-hover ? Theme.surface : transparent;
+
+                                    row-touch := TouchArea {
+                                        clicked => { root.contacts-call-entry(c.phone); }
+                                    }
+
+                                    HorizontalLayout {
+                                        padding-left: 10px;
+                                        padding-right: 10px;
+                                        spacing: 10px;
+
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Rectangle {
+                                                width: 30px;
+                                                height: 30px;
+                                                border-radius: 15px;
+                                                background: Theme.accent;
+                                                Text {
+                                                    text: c.initials;
+                                                    color: Theme.text-primary;
+                                                    font-size: 11px;
+                                                    font-weight: 700;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            alignment: center;
+                                            horizontal-stretch: 1;
+                                            spacing: 1px;
+                                            Text {
+                                                text: c.name;
+                                                color: Theme.text-primary;
+                                                font-size: 12px;
+                                                font-weight: 600;
+                                                overflow: elide;
+                                            }
+                                            Text {
+                                                text: c.label != "" ? "\{c.phone} · \{c.label}" : c.phone;
+                                                color: Theme.text-muted;
+                                                font-size: 11px;
+                                                overflow: elide;
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Rectangle {
+                                                width: 48px;
+                                                height: 26px;
+                                                border-radius: 6px;
+                                                background: qcall-touch.has-hover ? Theme.ok-green-hover : Theme.ok-green;
+                                                qcall-touch := TouchArea {
+                                                    clicked => { root.contacts-call-entry(c.phone); }
+                                                }
+                                                Text {
+                                                    text: "Call";
+                                                    color: white;
+                                                    font-size: 11px;
+                                                    font-weight: 700;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Bottom row divider
+                                    Rectangle {
+                                        y: parent.height - 1px;
+                                        height: 1px;
+                                        width: parent.width;
+                                        background: Theme.accent;
+                                        opacity: 0.4;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: "\{root.contacts-total} contacts · \{root.contacts-store-path}";
+                            color: Theme.text-muted;
+                            font-size: 10px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                        if !root.contacts-confirm-delete : Rectangle {
+                            height: 22px;
+                            TouchArea {
+                                clicked => { root.contacts-confirm-delete = true; }
+                            }
+                            Text {
+                                text: "Delete all";
+                                color: Theme.err-red;
+                                font-size: 11px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+                        if root.contacts-confirm-delete : HorizontalLayout {
+                            spacing: 6px;
+                            Rectangle {
+                                height: 22px;
+                                TouchArea {
+                                    clicked => {
+                                        root.contacts-confirm-delete = false;
+                                        root.contacts-delete-all();
+                                    }
+                                }
+                                Text {
+                                    text: "Confirm delete";
+                                    color: Theme.err-red;
+                                    font-size: 11px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            Rectangle {
+                                height: 22px;
+                                TouchArea {
+                                    clicked => { root.contacts-confirm-delete = false; }
+                                }
+                                Text {
+                                    text: "Cancel";
+                                    color: Theme.text-muted;
+                                    font-size: 11px;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ── Mode 3: Passphrase Locked ────────────────────────────
+                if root.contacts-view-mode == 3 : Rectangle {
+                    background: Theme.input-bg;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Theme.accent;
+
+                    VerticalBox {
+                        padding: 20px;
+                        spacing: 10px;
+                        alignment: center;
+
+                        Text {
+                            text: "Contacts are Passphrase-Locked";
+                            color: Theme.text-primary;
+                            font-size: 14px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                        }
+                        Text {
+                            text: "Enter your passphrase to unlock caller-ID lookup and dialer search. Calling still works while locked.";
+                            color: Theme.text-muted;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                            horizontal-alignment: center;
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            LineEdit {
+                                text <=> root.unlock-passphrase;
+                                placeholder-text: "Passphrase...";
+                                input-type: password;
+                                enabled: !root.contacts-busy;
+                                horizontal-stretch: 1;
+                                accepted => {
+                                    if (!root.contacts-busy && root.unlock-passphrase != "") {
+                                        root.contacts-unlock(root.unlock-passphrase);
+                                    }
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                CompactButton {
+                                    label: root.contacts-busy ? "Unlocking..." : "Unlock";
+                                    primary: true;
+                                    enabled: !root.contacts-busy && root.unlock-passphrase != "";
+                                    clicked => { root.contacts-unlock(root.unlock-passphrase); }
+                                }
+                            }
+                        }
+                        if root.contacts-error != "" : Text {
+                            text: root.contacts-error;
+                            color: Theme.err-red;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                            horizontal-alignment: center;
+                        }
+                    }
+                }
+
+                // ── Mode 4: Import CSV panel ─────────────────────────────
+                if root.contacts-view-mode == 4 : Rectangle {
+                    background: Theme.input-bg;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Theme.accent;
+
+                    VerticalBox {
+                        padding: 12px;
+                        spacing: 10px;
+
+                        HorizontalLayout {
+                            Text {
+                                text: "Import Google Contacts CSV";
+                                color: Theme.text-primary;
+                                font-size: 13px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            Rectangle {
+                                height: 20px;
+                                TouchArea {
+                                    enabled: !root.contacts-busy;
+                                    clicked => { root.contacts-cancel-import(); }
+                                }
+                                Text {
+                                    text: "Cancel";
+                                    color: Theme.text-muted;
+                                    font-size: 11px;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        // File picker row
+                        Rectangle {
+                            background: Theme.surface;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: Theme.accent;
+                            HorizontalLayout {
+                                padding: 8px;
+                                spacing: 8px;
+                                Text {
+                                    text: root.import-file-name;
+                                    color: root.import-has-file ? Theme.text-primary : Theme.text-muted;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    horizontal-stretch: 1;
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    CompactButton {
+                                        label: "Browse...";
+                                        enabled: !root.contacts-busy;
+                                        clicked => { root.contacts-browse-csv(); }
+                                    }
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: "Only Name and Phone Number(s) will be kept. Emails, notes, addresses, and birthdays are stripped automatically before encrypting.";
+                            color: Theme.text-muted;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+
+                        Text {
+                            text: "STORAGE PROTECTION";
+                            color: Theme.text-muted;
+                            font-size: 10px;
+                            font-weight: 700;
+                        }
+
+                        // Option 1: DPAPI
+                        Rectangle {
+                            background: Theme.surface;
+                            border-radius: 6px;
+                            border-width: root.import-enc-mode == 0 ? 2px : 1px;
+                            border-color: root.import-enc-mode == 0 ? Theme.info-blue : Theme.accent;
+
+                            TouchArea {
+                                enabled: !root.contacts-busy;
+                                clicked => {
+                                    root.import-enc-mode = 0;
+                                    root.contacts-error = "";
+                                }
+                            }
+                            VerticalLayout {
+                                padding: 9px;
+                                spacing: 2px;
+                                Text {
+                                    text: "Windows Account (DPAPI) — Recommended";
+                                    color: Theme.text-primary;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                }
+                                Text {
+                                    text: "Encrypted at rest in %LOCALAPPDATA%\\jVoIP-rs\\contacts.enc. Unlocks automatically with no prompt.";
+                                    color: Theme.text-muted;
+                                    font-size: 11px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        // Option 2: Passphrase
+                        Rectangle {
+                            background: Theme.surface;
+                            border-radius: 6px;
+                            border-width: root.import-enc-mode == 1 ? 2px : 1px;
+                            border-color: root.import-enc-mode == 1 ? Theme.info-blue : Theme.accent;
+
+                            TouchArea {
+                                enabled: !root.contacts-busy;
+                                clicked => {
+                                    root.import-enc-mode = 1;
+                                    root.contacts-error = "";
+                                }
+                            }
+                            VerticalLayout {
+                                padding: 9px;
+                                spacing: 2px;
+                                Text {
+                                    text: "Passphrase-locked (Argon2id)";
+                                    color: Theme.text-primary;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                }
+                                Text {
+                                    text: "Stronger offline protection. Prompts for your passphrase when unlocking Contacts (min 6 characters).";
+                                    color: Theme.text-muted;
+                                    font-size: 11px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        if root.import-enc-mode == 1 : HorizontalLayout {
+                            spacing: 6px;
+                            LineEdit {
+                                text <=> root.import-passphrase;
+                                placeholder-text: "New passphrase...";
+                                input-type: password;
+                                enabled: !root.contacts-busy;
+                                horizontal-stretch: 1;
+                            }
+                            LineEdit {
+                                text <=> root.import-passphrase-confirm;
+                                placeholder-text: "Confirm passphrase...";
+                                input-type: password;
+                                enabled: !root.contacts-busy;
+                                horizontal-stretch: 1;
+                            }
+                        }
+
+                        if root.contacts-error != "" : Text {
+                            text: root.contacts-error;
+                            color: Theme.err-red;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+
+                        Rectangle {
+                            background: Theme.incoming-bg;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: Theme.warn-yellow;
+                            HorizontalLayout {
+                                padding: 8px;
+                                Text {
+                                    text: "Reminder: Delete your plaintext contacts.csv from Downloads and empty the Recycle Bin after importing.";
+                                    color: Theme.warn-yellow;
+                                    font-size: 11px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            alignment: end;
+                            spacing: 8px;
+                            CompactButton {
+                                label: "Cancel";
+                                enabled: !root.contacts-busy;
+                                clicked => { root.contacts-cancel-import(); }
+                            }
+                            CompactButton {
+                                label: root.contacts-busy ? "Encrypting..." : "Encrypt & Import";
+                                primary: true;
+                                enabled: !root.contacts-busy && root.import-has-file;
+                                clicked => { root.contacts-submit-import(); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ═════════════════════════════════════════════════════════════════
+        // TAB 2: SETUP (Provisioning + Audio + Log)
+        // ═════════════════════════════════════════════════════════════════
+        if root.active-tab == 2 : VerticalLayout {
+            spacing: 10px;
+
+            // ── Provisioning panel ───────────────────────────────────────
+            Rectangle {
+                background: Theme.surface;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: Theme.accent;
+
+                VerticalBox {
+                    padding: 12px;
+                    spacing: 8px;
+
+                    Text {
+                        text: "PROVISIONING";
+                        color: Theme.text-muted;
+                        font-size: 11px;
+                        font-weight: 700;
+                    }
+
+                    HorizontalBox {
+                        padding: 0px;
+                        spacing: 8px;
+                        Text {
+                            text: "Router IP";
+                            color: Theme.text-muted;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            min-width: 68px;
+                        }
+                        LineEdit {
+                            text <=> root.router-ip;
+                            placeholder-text: "192.168.29.1";
+                            enabled: !root.busy;
+                            horizontal-stretch: 1;
+                            edited => {
+                                root.router-check-state = 0;
+                                if (root.provision-state == 3 || root.provision-state == 4 || root.provision-state == 5) {
+                                    root.provision-state = 0;
+                                }
+                            }
+                        }
+                        Button {
+                            text: root.router-check-state == 1 ? "Checking..." : "Check";
+                            enabled: !root.busy;
+                            clicked => { root.check-router(root.router-ip); }
+                        }
+                    }
+
+                    HorizontalBox {
+                        padding: 0px;
+                        spacing: 8px;
+                        Button {
+                            text: "Auto-Provision (Zero-OTP)";
+                            primary: true;
+                            enabled: !root.busy;
+                            horizontal-stretch: 1;
+                            clicked => { root.provision-zero-otp(root.router-ip); }
+                        }
+                        Button {
+                            text: "SMS OTP";
+                            enabled: !root.busy;
+                            clicked => { root.request-otp(root.router-ip); }
+                        }
+                    }
+
+                    if root.otp-visible : HorizontalBox {
+                        padding: 0px;
+                        spacing: 8px;
+                        Text {
+                            text: "OTP";
+                            color: Theme.text-muted;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            min-width: 68px;
+                        }
+                        LineEdit {
+                            text <=> root.otp-value;
+                            placeholder-text: "Enter OTP...";
+                            enabled: !root.busy;
+                            horizontal-stretch: 1;
+                            accepted => {
+                                if (!root.busy && root.otp-value != "") {
+                                    root.provision-with-otp(root.router-ip, root.otp-value);
+                                }
+                            }
+                        }
+                        Button {
+                            text: "Submit OTP";
+                            primary: true;
+                            enabled: !root.busy && root.otp-value != "";
+                            clicked => { root.provision-with-otp(root.router-ip, root.otp-value); }
+                        }
+                    }
+                }
+            }
+
+            // ── Audio devices panel ──────────────────────────────────────
+            Rectangle {
+                background: Theme.surface;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: Theme.accent;
+
+                VerticalBox {
+                    padding: 12px;
+                    spacing: 8px;
+
+                    HorizontalBox {
+                        padding: 0px;
+                        spacing: 8px;
+                        Text {
+                            text: "AUDIO";
+                            color: Theme.text-muted;
+                            font-size: 11px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        Button {
+                            text: root.mic-muted ? "Unmute" : "Mute";
+                            clicked => { root.toggle-mute(); }
+                        }
+                        Button {
+                            text: "Refresh";
+                            clicked => { root.refresh-audio-devices(); }
+                        }
+                    }
+
+                    HorizontalBox {
+                        padding: 0px;
+                        spacing: 8px;
+                        Text {
+                            text: "Mic";
+                            color: Theme.text-muted;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            min-width: 58px;
+                        }
+                        ComboBox {
+                            model: root.mic-devices;
+                            current-value <=> root.selected-mic;
+                            horizontal-stretch: 1;
+                            selected(val) => { root.select-mic(val); }
+                        }
+                    }
+
+                    HorizontalBox {
+                        padding: 0px;
+                        spacing: 8px;
+                        Text {
+                            text: "Speaker";
+                            color: Theme.text-muted;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            min-width: 58px;
+                        }
+                        ComboBox {
+                            model: root.speaker-devices;
+                            current-value <=> root.selected-speaker;
+                            horizontal-stretch: 1;
+                            selected(val) => { root.select-speaker(val); }
+                        }
+                    }
+                }
+            }
+
+            // ── Log panel ────────────────────────────────────────────────
+            Rectangle {
+                background: Theme.surface;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: Theme.accent;
+
+                VerticalBox {
+                    padding: 10px;
+                    spacing: 6px;
+                    Text {
+                        text: "LOG";
+                        color: Theme.text-muted;
+                        font-size: 11px;
+                        font-weight: 700;
+                    }
+                    LogArea {
+                        log-text: root.log-text;
+                    }
                 }
             }
         }

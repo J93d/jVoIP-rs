@@ -3,3 +3,5 @@
 jio_sip_config.json
 *.log
 *.txt
+*.csv
+*.enc

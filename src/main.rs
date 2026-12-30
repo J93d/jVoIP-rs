@@ -4,6 +4,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod config;
+mod contacts;
 mod crypto;
 mod provisioner;
 mod rtp_audio;
@@ -37,6 +38,11 @@ struct AppState {
     audio_selection: Arc<Mutex<AudioSelection>>,
     connect_gen: u64,
     active_call_incoming: bool,
+    contacts_path: Option<std::path::PathBuf>,
+    contacts: Vec<contacts::Contact>,
+    contacts_mode: Option<contacts::ProtectionMode>,
+    contacts_locked: bool,
+    pending_csv_path: Option<std::path::PathBuf>,
 }
 
 // ─── Main ─────────────────────────────────────────────────────────────────────
@@ -98,6 +104,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ── Shared state ─────────────────────────────────────────────────────
     let audio_selection = Arc::new(Mutex::new(AudioSelection::default()));
+    let contacts_path = contacts::default_store_path().ok();
     let state = Arc::new(Mutex::new(AppState {
         sip_client: None,
         config: None,
@@ -105,7 +112,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         audio_selection: Arc::clone(&audio_selection),
         connect_gen: 0,
         active_call_incoming: false,
+        contacts_path,
+        contacts: Vec::new(),
+        contacts_mode: None,
+        contacts_locked: false,
+        pending_csv_path: None,
     }));
+
+    // ── Initialize encrypted contacts store ──────────────────────────────
+    ui.set_contacts_store_path(contacts::display_store_path().as_str().into());
+    init_contacts_store(&ui, &state);
 
     // ── Populate initial audio devices (default + Bluetooth/wired) ───────
     populate_audio_devices(&ui, &audio_selection);
@@ -145,6 +161,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 ui.set_sip_state(code);
                                 if code == 0 {
                                     ui.set_incoming_caller("".into());
+                                    ui.set_incoming_caller_name("".into());
                                 }
                                 ui.set_busy(false);
                             }
@@ -152,7 +169,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .ok();
                     }
                     SipEvent::IncomingCall { from, call_id } => {
-                        lock_unpoisoned(&state_evt).active_call_incoming = true;
+                        let caller_name = {
+                            let mut s = lock_unpoisoned(&state_evt);
+                            s.active_call_incoming = true;
+                            if s.contacts_locked {
+                                String::new()
+                            } else {
+                                contacts::find_caller(&s.contacts, &from)
+                                    .map(|c| c.name.clone())
+                                    .unwrap_or_default()
+                            }
+                        };
                         log::info!("[~] Incoming call {} from {}", call_id, from);
                         let msg = format!("[~] Incoming call from: {}", from);
                         let caller = from.clone();
@@ -160,6 +187,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             if let Some(ui) = ui_weak3.upgrade() {
                                 append_log(&ui, &msg);
                                 ui.set_incoming_caller(caller.as_str().into());
+                                ui.set_incoming_caller_name(caller_name.as_str().into());
                                 ui.set_sip_state(4);
                             }
                         })
@@ -170,6 +198,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             if let Some(ui) = ui_weak3.upgrade() {
                                 append_log(&ui, "[+] Call connected!");
                                 ui.set_incoming_caller("".into());
+                                ui.set_incoming_caller_name("".into());
                                 ui.set_sip_state(3);
                             }
                         })
@@ -186,11 +215,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             if let Some(ui) = ui_weak3.upgrade() {
                                 append_log(&ui, "[*] Call ended.");
                                 ui.set_incoming_caller("".into());
+                                ui.set_incoming_caller_name("".into());
                                 if ui.get_sip_state() != 0 {
                                     ui.set_sip_state(2);
                                 }
                                 if !was_incoming {
                                     ui.set_dial_number("".into());
+                                    ui.set_dial_suggestions(ModelRc::new(VecModel::from(
+                                        Vec::new(),
+                                    )));
                                 }
                             }
                         })
@@ -535,6 +568,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ui.set_sip_state(0);
                     ui.set_busy(true);
                     ui.set_incoming_caller("".into());
+                    ui.set_incoming_caller_name("".into());
                     append_log(&ui, "[*] Disconnecting SIP…");
                 }
                 let ui_w = ui_weak2.clone();
@@ -556,6 +590,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ui.set_sip_state(0);
                 ui.set_busy(false);
                 ui.set_incoming_caller("".into());
+                ui.set_incoming_caller_name("".into());
                 append_log(&ui, "[*] SIP disconnected.");
             }
         });
@@ -620,9 +655,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(ui) = ui_weak2.upgrade() {
                     append_log(&ui, "[*] Hanging up…");
                     ui.set_incoming_caller("".into());
+                    ui.set_incoming_caller_name("".into());
                     ui.set_sip_state(2);
                     if !was_incoming {
                         ui.set_dial_number("".into());
+                        ui.set_dial_suggestions(ModelRc::new(VecModel::from(Vec::new())));
                     }
                 }
                 rt2.spawn(async move {
@@ -630,6 +667,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 });
             } else if let Some(ui) = ui_weak2.upgrade() {
                 ui.set_incoming_caller("".into());
+                ui.set_incoming_caller_name("".into());
                 ui.set_sip_state(0);
             }
         });
@@ -681,6 +719,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(ui) = ui_w.upgrade() {
                     append_log(&ui, "[*] Declining incoming call…");
                     ui.set_incoming_caller("".into());
+                    ui.set_incoming_caller_name("".into());
                     ui.set_sip_state(2);
                 }
                 rt2.spawn(async move {
@@ -697,6 +736,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 });
             } else if let Some(ui) = ui_w.upgrade() {
                 ui.set_incoming_caller("".into());
+                ui.set_incoming_caller_name("".into());
                 ui.set_sip_state(0);
             }
         });
@@ -705,11 +745,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ── Callback: Digit pressed ───────────────────────────────────────────
     {
         let ui_weak2 = ui_weak.clone();
+        let state2 = Arc::clone(&state);
         ui.on_digit_pressed(move |digit| {
             if let Some(ui) = ui_weak2.upgrade() {
                 let mut current = ui.get_dial_number().to_string();
                 current.push_str(&digit);
                 ui.set_dial_number(current.as_str().into());
+                update_dial_suggestions(&ui, &state2, &current);
             }
         });
     }
@@ -717,11 +759,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ── Callback: Backspace ───────────────────────────────────────────────
     {
         let ui_weak2 = ui_weak.clone();
+        let state2 = Arc::clone(&state);
         ui.on_backspace(move || {
             if let Some(ui) = ui_weak2.upgrade() {
                 let mut s = ui.get_dial_number().to_string();
                 s.pop();
                 ui.set_dial_number(s.as_str().into());
+                update_dial_suggestions(&ui, &state2, &s);
             }
         });
     }
@@ -732,9 +776,415 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.on_clear_dial(move || {
             if let Some(ui) = ui_weak2.upgrade() {
                 ui.set_dial_number("".into());
+                ui.set_dial_suggestions(ModelRc::new(VecModel::from(Vec::new())));
             }
         });
     }
+
+    // ── Callback: Dial input edited (live contact autocomplete) ──────────
+    {
+        let ui_weak2 = ui_weak.clone();
+        let state2 = Arc::clone(&state);
+        ui.on_dial_input_changed(move |text| {
+            if let Some(ui) = ui_weak2.upgrade() {
+                update_dial_suggestions(&ui, &state2, text.as_str());
+            }
+        });
+    }
+
+    // ── Contacts callbacks ────────────────────────────────────────────────
+    {
+        let ui_weak2 = ui_weak.clone();
+        let state2 = Arc::clone(&state);
+        ui.on_contacts_search_changed(move |query| {
+            if let Some(ui) = ui_weak2.upgrade() {
+                refresh_contacts_model(&ui, &state2, query.as_str());
+            }
+        });
+    }
+
+    {
+        let ui_weak2 = ui_weak.clone();
+        let state2 = Arc::clone(&state);
+        ui.on_contacts_open_import(move || {
+            lock_unpoisoned(&state2).pending_csv_path = None;
+            if let Some(ui) = ui_weak2.upgrade() {
+                ui.set_import_file_name("No file selected".into());
+                ui.set_import_has_file(false);
+                ui.set_import_passphrase("".into());
+                ui.set_import_passphrase_confirm("".into());
+                ui.set_contacts_error("".into());
+                ui.set_contacts_confirm_delete(false);
+                ui.set_contacts_view_mode(4);
+            }
+        });
+    }
+
+    {
+        let ui_weak2 = ui_weak.clone();
+        let state2 = Arc::clone(&state);
+        ui.on_contacts_cancel_import(move || {
+            let mode = {
+                let mut s = lock_unpoisoned(&state2);
+                s.pending_csv_path = None;
+                current_contacts_view_mode(&s)
+            };
+            if let Some(ui) = ui_weak2.upgrade() {
+                ui.set_import_file_name("No file selected".into());
+                ui.set_import_has_file(false);
+                ui.set_import_passphrase("".into());
+                ui.set_import_passphrase_confirm("".into());
+                ui.set_contacts_error("".into());
+                ui.set_contacts_view_mode(mode);
+            }
+        });
+    }
+
+    {
+        let ui_weak2 = ui_weak.clone();
+        let state2 = Arc::clone(&state);
+        ui.on_contacts_browse_csv(move || {
+            let uw = ui_weak2.clone();
+            let st = Arc::clone(&state2);
+            std::thread::spawn(move || {
+                let mut dialog = rfd::FileDialog::new()
+                    .set_title("Select Google Contacts CSV")
+                    .add_filter("CSV Files", &["csv"]);
+                if let Some(downloads) = contacts::default_downloads_dir() {
+                    dialog = dialog.set_directory(downloads);
+                }
+                let picked = dialog.pick_file();
+                if let Some(path) = picked {
+                    let display_name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "contacts.csv".to_string());
+                    lock_unpoisoned(&st).pending_csv_path = Some(path);
+                    slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = uw.upgrade() {
+                            ui.set_import_file_name(display_name.as_str().into());
+                            ui.set_import_has_file(true);
+                            ui.set_contacts_error("".into());
+                        }
+                    })
+                    .ok();
+                }
+            });
+        });
+    }
+
+    {
+        let rt2 = Arc::clone(&rt);
+        let ui_weak2 = ui_weak.clone();
+        let state2 = Arc::clone(&state);
+        ui.on_contacts_submit_import(move || {
+            let Some(ui) = ui_weak2.upgrade() else {
+                return;
+            };
+            let enc_mode_idx = ui.get_import_enc_mode();
+            let pw = zeroize::Zeroizing::new(ui.get_import_passphrase().to_string());
+            let pw_confirm = zeroize::Zeroizing::new(ui.get_import_passphrase_confirm().to_string());
+
+            let (csv_path_opt, store_path_opt) = {
+                let s = lock_unpoisoned(&state2);
+                (s.pending_csv_path.clone(), s.contacts_path.clone())
+            };
+            let Some(csv_path) = csv_path_opt else {
+                ui.set_contacts_error("Please browse and select a CSV file first.".into());
+                return;
+            };
+            let Some(store_path) = store_path_opt else {
+                ui.set_contacts_error("Cannot locate %LOCALAPPDATA% for storing contacts.".into());
+                return;
+            };
+
+            let mode = if enc_mode_idx == 1 {
+                if pw.chars().count() < 6 {
+                    ui.set_contacts_error("Passphrase must be at least 6 characters.".into());
+                    return;
+                }
+                if pw.as_str() != pw_confirm.as_str() {
+                    ui.set_contacts_error("Passphrases do not match.".into());
+                    return;
+                }
+                contacts::ProtectionMode::Passphrase
+            } else {
+                contacts::ProtectionMode::Dpapi
+            };
+
+            // Clear passphrase fields from UI immediately.
+            ui.set_import_passphrase("".into());
+            ui.set_import_passphrase_confirm("".into());
+            ui.set_contacts_error("".into());
+            ui.set_contacts_busy(true);
+
+            let uw = ui_weak2.clone();
+            let st = Arc::clone(&state2);
+            rt2.spawn(async move {
+                let pw_opt = if mode == contacts::ProtectionMode::Passphrase {
+                    Some(pw)
+                } else {
+                    None
+                };
+                let result = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<contacts::Contact>> {
+                    let imported = contacts::import_csv_file(&csv_path)?;
+                    if imported.is_empty() {
+                        anyhow::bail!("No valid phone numbers found in CSV.");
+                    }
+                    contacts::save_encrypted(
+                        &store_path,
+                        &imported,
+                        mode,
+                        pw_opt.as_deref().map(|s| s.as_str()),
+                    )?;
+                    Ok(imported)
+                })
+                .await;
+
+                match result {
+                    Ok(Ok(imported)) => {
+                        let count = imported.len();
+                        {
+                            let mut s = lock_unpoisoned(&st);
+                            s.contacts = imported;
+                            s.contacts_mode = Some(mode);
+                            s.contacts_locked = false;
+                            s.pending_csv_path = None;
+                        }
+                        slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = uw.upgrade() {
+                                ui.set_contacts_busy(false);
+                                ui.set_contacts_locked(false);
+                                ui.set_import_file_name("No file selected".into());
+                                ui.set_import_has_file(false);
+                                ui.set_contacts_search("".into());
+                                ui.set_contacts_view_mode(if mode == contacts::ProtectionMode::Passphrase {
+                                    2
+                                } else {
+                                    1
+                                });
+                                ui.set_contacts_notice(
+                                    format!(
+                                        "Imported {} contacts (encrypted). Delete your plaintext CSV and empty Recycle Bin.",
+                                        count
+                                    )
+                                    .as_str()
+                                    .into(),
+                                );
+                                refresh_contacts_model(&ui, &st, "");
+                                let q = ui.get_dial_number().to_string();
+                                update_dial_suggestions(&ui, &st, &q);
+                                log_both(
+                                    &ui,
+                                    &format!("[CONTACTS] Imported {} contacts (encrypted).", count),
+                                );
+                            }
+                        })
+                        .ok();
+                    }
+                    Ok(Err(e)) => {
+                        let err = e.to_string();
+                        slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = uw.upgrade() {
+                                ui.set_contacts_busy(false);
+                                ui.set_contacts_error(err.as_str().into());
+                            }
+                        })
+                        .ok();
+                    }
+                    Err(_) => {
+                        slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = uw.upgrade() {
+                                ui.set_contacts_busy(false);
+                                ui.set_contacts_error("Import task failed unexpectedly.".into());
+                            }
+                        })
+                        .ok();
+                    }
+                }
+            });
+        });
+    }
+
+    {
+        let rt2 = Arc::clone(&rt);
+        let ui_weak2 = ui_weak.clone();
+        let state2 = Arc::clone(&state);
+        ui.on_contacts_unlock(move |passphrase| {
+            let Some(ui) = ui_weak2.upgrade() else {
+                return;
+            };
+            let pw = zeroize::Zeroizing::new(passphrase.to_string());
+            let store_path_opt = lock_unpoisoned(&state2).contacts_path.clone();
+            let Some(store_path) = store_path_opt else {
+                ui.set_contacts_error("Cannot locate contacts store path.".into());
+                return;
+            };
+            ui.set_unlock_passphrase("".into());
+            ui.set_contacts_error("".into());
+            ui.set_contacts_busy(true);
+
+            let uw = ui_weak2.clone();
+            let st = Arc::clone(&state2);
+            rt2.spawn(async move {
+                let result = tokio::task::spawn_blocking(move || {
+                    contacts::load_encrypted(&store_path, Some(pw.as_str()))
+                })
+                .await;
+
+                match result {
+                    Ok(Ok((loaded, mode))) => {
+                        let count = loaded.len();
+                        {
+                            let mut s = lock_unpoisoned(&st);
+                            s.contacts = loaded;
+                            s.contacts_mode = Some(mode);
+                            s.contacts_locked = false;
+                        }
+                        slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = uw.upgrade() {
+                                ui.set_contacts_busy(false);
+                                ui.set_contacts_locked(false);
+                                ui.set_contacts_view_mode(
+                                    if mode == contacts::ProtectionMode::Passphrase {
+                                        2
+                                    } else {
+                                        1
+                                    },
+                                );
+                                let q = ui.get_contacts_search().to_string();
+                                refresh_contacts_model(&ui, &st, &q);
+                                let dq = ui.get_dial_number().to_string();
+                                update_dial_suggestions(&ui, &st, &dq);
+                                append_log(
+                                    &ui,
+                                    &format!("[CONTACTS] Unlocked ({} contacts).", count),
+                                );
+                            }
+                        })
+                        .ok();
+                    }
+                    Ok(Err(e)) => {
+                        let err = e.to_string();
+                        slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = uw.upgrade() {
+                                ui.set_contacts_busy(false);
+                                ui.set_contacts_error(err.as_str().into());
+                            }
+                        })
+                        .ok();
+                    }
+                    Err(_) => {
+                        slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = uw.upgrade() {
+                                ui.set_contacts_busy(false);
+                                ui.set_contacts_error("Unlock failed unexpectedly.".into());
+                            }
+                        })
+                        .ok();
+                    }
+                }
+            });
+        });
+    }
+
+    {
+        let ui_weak2 = ui_weak.clone();
+        let state2 = Arc::clone(&state);
+        ui.on_contacts_lock(move || {
+            {
+                let mut s = lock_unpoisoned(&state2);
+                s.contacts.clear(); // Contact derives Zeroize(drop)
+                s.contacts_locked = true;
+            }
+            if let Some(ui) = ui_weak2.upgrade() {
+                ui.set_contacts_locked(true);
+                ui.set_contacts_view_mode(3);
+                ui.set_contacts_search("".into());
+                ui.set_contacts_error("".into());
+                ui.set_contacts_total(0);
+                ui.set_contacts_list(ModelRc::new(VecModel::from(Vec::new())));
+                ui.set_dial_suggestions(ModelRc::new(VecModel::from(Vec::new())));
+                append_log(&ui, "[CONTACTS] Locked and cleared from memory.");
+            }
+        });
+    }
+
+    {
+        let ui_weak2 = ui_weak.clone();
+        let state2 = Arc::clone(&state);
+        ui.on_contacts_delete_all(move || {
+            let path_opt = {
+                let mut s = lock_unpoisoned(&state2);
+                s.contacts.clear();
+                s.contacts_mode = None;
+                s.contacts_locked = false;
+                s.pending_csv_path = None;
+                s.contacts_path.clone()
+            };
+            if let Some(path) = path_opt {
+                let _ = contacts::delete_store(&path);
+            }
+            if let Some(ui) = ui_weak2.upgrade() {
+                ui.set_contacts_locked(false);
+                ui.set_contacts_view_mode(0);
+                ui.set_contacts_search("".into());
+                ui.set_contacts_error("".into());
+                ui.set_contacts_notice("".into());
+                ui.set_contacts_total(0);
+                ui.set_contacts_list(ModelRc::new(VecModel::from(Vec::new())));
+                ui.set_dial_suggestions(ModelRc::new(VecModel::from(Vec::new())));
+                append_log(&ui, "[CONTACTS] Deleted encrypted contacts store.");
+            }
+        });
+    }
+
+    {
+        let ui_weak2 = ui_weak.clone();
+        ui.on_contacts_call_entry(move |phone| {
+            if let Some(ui) = ui_weak2.upgrade() {
+                ui.set_dial_number(phone);
+                ui.set_dial_suggestions(ModelRc::new(VecModel::from(Vec::new())));
+                ui.set_active_tab(0);
+            }
+        });
+    }
+
+    {
+        let ui_weak2 = ui_weak.clone();
+        ui.on_contacts_pick_suggestion(move |phone| {
+            if let Some(ui) = ui_weak2.upgrade() {
+                ui.set_dial_number(phone);
+                ui.set_dial_suggestions(ModelRc::new(VecModel::from(Vec::new())));
+            }
+        });
+    }
+
+    {
+        let rt2 = Arc::clone(&rt);
+        let ui_weak2 = ui_weak.clone();
+        ui.on_contacts_copy_url(move || {
+            if contacts::copy_to_clipboard(contacts::GOOGLE_CONTACTS_URL).is_ok() {
+                if let Some(ui) = ui_weak2.upgrade() {
+                    ui.set_contacts_url_copied(true);
+                }
+                let uw = ui_weak2.clone();
+                rt2.spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                    slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = uw.upgrade() {
+                            ui.set_contacts_url_copied(false);
+                        }
+                    })
+                    .ok();
+                });
+            }
+        });
+    }
+
+    ui.on_contacts_open_url(move || {
+        contacts::open_google_contacts_url();
+    });
 
     // ── Callback: Refresh audio devices ──────────────────────────────────
     {
@@ -1022,6 +1472,113 @@ fn spawn_sip_connect(
             });
         }
     }
+}
+
+// ─── Helpers: encrypted contacts UI binding ─────────────────────────────────
+
+fn current_contacts_view_mode(s: &AppState) -> i32 {
+    if s.contacts_locked {
+        3
+    } else {
+        match s.contacts_mode {
+            Some(contacts::ProtectionMode::Dpapi) => 1,
+            Some(contacts::ProtectionMode::Passphrase) => 2,
+            None => 0,
+        }
+    }
+}
+
+fn init_contacts_store(ui: &AppWindow, state: &Arc<Mutex<AppState>>) {
+    let path_opt = lock_unpoisoned(state).contacts_path.clone();
+    let Some(path) = path_opt else {
+        ui.set_contacts_view_mode(0);
+        return;
+    };
+    match contacts::inspect_store(&path) {
+        contacts::StoreStatus::None => {
+            ui.set_contacts_view_mode(0);
+            ui.set_contacts_locked(false);
+        }
+        contacts::StoreStatus::Dpapi => match contacts::load_encrypted(&path, None) {
+            Ok((loaded, mode)) => {
+                let count = loaded.len();
+                {
+                    let mut s = lock_unpoisoned(state);
+                    s.contacts = loaded;
+                    s.contacts_mode = Some(mode);
+                    s.contacts_locked = false;
+                }
+                ui.set_contacts_view_mode(1);
+                ui.set_contacts_locked(false);
+                refresh_contacts_model(ui, state, "");
+                append_log(
+                    ui,
+                    &format!("[CONTACTS] Loaded {} encrypted contacts.", count),
+                );
+            }
+            Err(e) => {
+                ui.set_contacts_view_mode(0);
+                ui.set_contacts_error(format!("Could not unlock contacts: {}", e).as_str().into());
+                append_log(ui, "[-] Failed to decrypt local contacts store.");
+            }
+        },
+        contacts::StoreStatus::Passphrase => {
+            {
+                let mut s = lock_unpoisoned(state);
+                s.contacts_mode = Some(contacts::ProtectionMode::Passphrase);
+                s.contacts_locked = true;
+            }
+            ui.set_contacts_view_mode(3);
+            ui.set_contacts_locked(true);
+            append_log(
+                ui,
+                "[CONTACTS] Passphrase-locked store detected. Unlock in Contacts tab.",
+            );
+        }
+    }
+}
+
+fn to_contact_item(c: &contacts::Contact) -> ContactItem {
+    ContactItem {
+        name: c.name.as_str().into(),
+        phone: c.phone.as_str().into(),
+        label: c.label.as_str().into(),
+        initials: c.initials().as_str().into(),
+    }
+}
+
+fn refresh_contacts_model(ui: &AppWindow, state: &Arc<Mutex<AppState>>, query: &str) {
+    let (total, items) = {
+        let s = lock_unpoisoned(state);
+        if s.contacts_locked {
+            (0usize, Vec::new())
+        } else {
+            let filtered = contacts::filter_contacts(&s.contacts, query, 500);
+            let mapped: Vec<ContactItem> = filtered.into_iter().map(to_contact_item).collect();
+            (s.contacts.len(), mapped)
+        }
+    };
+    ui.set_contacts_total(total as i32);
+    ui.set_contacts_list(ModelRc::new(VecModel::from(items)));
+}
+
+fn update_dial_suggestions(ui: &AppWindow, state: &Arc<Mutex<AppState>>, query: &str) {
+    if query.trim().is_empty() {
+        ui.set_dial_suggestions(ModelRc::new(VecModel::from(Vec::new())));
+        return;
+    }
+    let items: Vec<ContactItem> = {
+        let s = lock_unpoisoned(state);
+        if s.contacts_locked || s.contacts.is_empty() {
+            Vec::new()
+        } else {
+            contacts::filter_contacts(&s.contacts, query, 3)
+                .into_iter()
+                .map(to_contact_item)
+                .collect()
+        }
+    };
+    ui.set_dial_suggestions(ModelRc::new(VecModel::from(items)));
 }
 
 // ─── Helper: append a line to the log text property ─────────────────────────

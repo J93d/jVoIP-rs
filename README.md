@@ -1,6 +1,6 @@
 # Jio Landline VoIP Desktop App (Rust + Slint)
 
-A native Windows desktop softphone application replicating the behavior of `arnab8820/jf-landline`. Built with a **Rust** backend and **Slint GUI**.
+A native Windows desktop softphone application replicating the behavior of [`arnab8820/jf-landline`](https://github.com/arnab8820/jf-landline). Built with a **Rust** backend and **Slint GUI**.
 
 ---
 
@@ -39,7 +39,7 @@ d:\Py_Scripts\jVoIP-rs\
 ## 🚀 Building & Running
 
 ### Requirements
-- **Rust Toolchain**: `stable-x86_64-pc-windows-msvc` (Rust 1.80+)
+- **Rust Toolchain**: `stable-x86_64-pc-windows-msvc` (Rust 1.91+)
 - **Windows OS**: Connected to your home **JioFiber** or **Jio AirFiber** Wi-Fi/LAN network.
 
 ### Run in Debug Mode

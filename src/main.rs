@@ -15,10 +15,9 @@ use anyhow::Result;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use tokio::sync::mpsc;
 
-use config::{load_config, save_config, SipConfig, CONFIG_FILE};
+use config::SipConfig;
 use provisioner::{
     check_router_status, provision_zero_otp, trigger_otp, verify_otp, OtpSession, OtpTriggerResult,
-    ROUTER_DEFAULT_IP,
 };
 use rtp_audio::{list_audio_devices, AudioSelection, DEFAULT_DEVICE_LABEL};
 use sip_client::{SipClient, SipEvent, SipState};
@@ -92,32 +91,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build()?;
     let rt = Arc::new(rt);
 
-    // ── Load saved config ─────────────────────────────────────────────────
-    let initial_config = load_config(CONFIG_FILE);
-
     // ── Create the Slint window ───────────────────────────────────────────
     let ui = AppWindow::new()?;
     ui.set_app_version(env!("CARGO_PKG_VERSION").into());
     let ui_weak = ui.as_weak();
 
-    // ── Populate UI from saved config if available ────────────────────────
-    if let Some(ref cfg) = initial_config {
-        ui.set_has_config(cfg.is_valid());
-        ui.set_landline_number(cfg.display_number().into());
-        let router_ip = if cfg.router_ip.trim().is_empty() {
-            ROUTER_DEFAULT_IP
-        } else {
-            cfg.router_ip.trim()
-        };
-        ui.set_router_ip(router_ip.into());
-        append_log(&ui, &format!("[+] Loaded config for {}", cfg.display_number()));
-    }
-
     // ── Shared state ─────────────────────────────────────────────────────
     let audio_selection = Arc::new(Mutex::new(AudioSelection::default()));
     let state = Arc::new(Mutex::new(AppState {
         sip_client: None,
-        config: initial_config,
+        config: None,
         otp_session: None,
         audio_selection: Arc::clone(&audio_selection),
         connect_gen: 0,
@@ -258,34 +241,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 match result {
                     Ok(cfg) => {
                         let display = cfg.display_number().to_string();
-                        if let Err(e) = save_config(&cfg, CONFIG_FILE) {
-                            let err = format!("[-] Save config failed: {}", e);
-                            log::error!("{}", err);
-                            slint::invoke_from_event_loop(move || {
-                                if let Some(ui) = uw.upgrade() {
-                                    append_log(&ui, &err);
-                                    ui.set_provision_state(5);
-                                    ui.set_busy(false);
-                                }
-                            }).ok();
-                        } else {
-                            {
-                                let mut s = lock_unpoisoned(&state3);
-                                s.config = Some(cfg);
-                                s.otp_session = None;
-                            }
-                            log::info!("[+] Credentials saved!");
-                            slint::invoke_from_event_loop(move || {
-                                if let Some(ui) = uw.upgrade() {
-                                    ui.set_has_config(true);
-                                    ui.set_provision_state(4);
-                                    ui.set_otp_visible(false);
-                                    ui.set_landline_number(display.as_str().into());
-                                    append_log(&ui, "[+] Credentials saved!");
-                                    ui.set_busy(false);
-                                }
-                            }).ok();
+                        {
+                            let mut s = lock_unpoisoned(&state3);
+                            s.config = Some(cfg);
+                            s.otp_session = None;
                         }
+                        log::info!("[+] Credentials loaded in memory!");
+                        slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = uw.upgrade() {
+                                ui.set_has_config(true);
+                                ui.set_provision_state(4);
+                                ui.set_otp_visible(false);
+                                ui.set_landline_number(display.as_str().into());
+                                append_log(&ui, "[+] Credentials ready (in memory only).");
+                                ui.set_busy(false);
+                            }
+                        }).ok();
                     }
                     Err(e) => {
                         let err = format!("[-] Provisioning failed: {}", e);
@@ -343,30 +314,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     Ok(OtpTriggerResult::AlreadyProvisioned(cfg)) => {
                         let display = cfg.display_number().to_string();
-                        if let Err(e) = save_config(&cfg, CONFIG_FILE) {
-                            let err = format!("[-] Save config failed: {}", e);
-                            log::error!("{}", err);
-                            slint::invoke_from_event_loop(move || {
-                                if let Some(ui) = ui_w2.upgrade() {
-                                    append_log(&ui, &err);
-                                    ui.set_provision_state(5);
-                                    ui.set_busy(false);
-                                }
-                            }).ok();
-                        } else {
-                            lock_unpoisoned(&state3).config = Some(cfg);
-                            log::info!("[+] Credentials saved!");
-                            slint::invoke_from_event_loop(move || {
-                                if let Some(ui) = ui_w2.upgrade() {
-                                    ui.set_has_config(true);
-                                    ui.set_provision_state(4);
-                                    ui.set_otp_visible(false);
-                                    ui.set_landline_number(display.as_str().into());
-                                    append_log(&ui, "[+] Credentials saved!");
-                                    ui.set_busy(false);
-                                }
-                            }).ok();
-                        }
+                        lock_unpoisoned(&state3).config = Some(cfg);
+                        log::info!("[+] Credentials loaded in memory!");
+                        slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = ui_w2.upgrade() {
+                                ui.set_has_config(true);
+                                ui.set_provision_state(4);
+                                ui.set_otp_visible(false);
+                                ui.set_landline_number(display.as_str().into());
+                                append_log(&ui, "[+] Credentials ready (in memory only).");
+                                ui.set_busy(false);
+                            }
+                        }).ok();
                     }
                     Err(e) => {
                         let err = format!("[-] OTP request failed: {}", e);
@@ -447,35 +406,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 match result {
                     Ok(cfg) => {
                         let display = cfg.display_number().to_string();
-                        if let Err(e) = save_config(&cfg, CONFIG_FILE) {
-                            let err = format!("[-] Save config failed: {}", e);
-                            log::error!("{}", err);
-                            slint::invoke_from_event_loop(move || {
-                                if let Some(ui) = uw.upgrade() {
-                                    append_log(&ui, &err);
-                                    ui.set_provision_state(5);
-                                    ui.set_busy(false);
-                                }
-                            }).ok();
-                        } else {
-                            {
-                                let mut s = lock_unpoisoned(&state3);
-                                s.config = Some(cfg);
-                                s.otp_session = None;
-                            }
-                            log::info!("[+] OTP provisioning success!");
-                            slint::invoke_from_event_loop(move || {
-                                if let Some(ui) = uw.upgrade() {
-                                    ui.set_has_config(true);
-                                    ui.set_provision_state(4);
-                                    ui.set_otp_visible(false);
-                                    ui.set_otp_value("".into());
-                                    ui.set_landline_number(display.as_str().into());
-                                    append_log(&ui, "[+] OTP provisioning success!");
-                                    ui.set_busy(false);
-                                }
-                            }).ok();
+                        {
+                            let mut s = lock_unpoisoned(&state3);
+                            s.config = Some(cfg);
+                            s.otp_session = None;
                         }
+                        log::info!("[+] OTP provisioning success!");
+                        slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = uw.upgrade() {
+                                ui.set_has_config(true);
+                                ui.set_provision_state(4);
+                                ui.set_otp_visible(false);
+                                ui.set_otp_value("".into());
+                                ui.set_landline_number(display.as_str().into());
+                                append_log(&ui, "[+] OTP provisioning success (in memory only)!");
+                                ui.set_busy(false);
+                            }
+                        }).ok();
                     }
                     Err(e) => {
                         let err = format!("[-] OTP provisioning failed: {}", e);
@@ -543,85 +490,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let ui_weak2 = ui_weak.clone();
         let sip_event_tx2 = sip_event_tx.clone();
         ui.on_connect_sip(move || {
-            let cfg_opt = lock_unpoisoned(&state2).config.clone();
-            let ui_w = ui_weak2.clone();
-            let state3 = Arc::clone(&state2);
-            let tx = sip_event_tx2.clone();
-
-            match cfg_opt {
-                None => {
-                    if let Some(ui) = ui_w.upgrade() {
-                        append_log(&ui, "[-] No credentials. Please provision first.");
-                    }
-                }
-                Some(cfg) if !cfg.is_valid() => {
-                    if let Some(ui) = ui_w.upgrade() {
-                        append_log(&ui, "[-] Incomplete SIP credentials. Please re-provision.");
-                    }
-                }
-                Some(cfg) => {
-                    let (my_gen, audio_sel) = {
-                        let mut s = lock_unpoisoned(&state2);
-                        s.connect_gen = s.connect_gen.wrapping_add(1);
-                        if let Some(old_client) = s.sip_client.take() {
-                            old_client.stop_silent();
-                        }
-                        s.active_call_incoming = false;
-                        (s.connect_gen, Arc::clone(&s.audio_selection))
-                    };
-                    if let Some(ui) = ui_w.upgrade() {
-                        ui.set_busy(true);
-                        append_log(&ui, "[*] Connecting SIP…");
-                    }
-                    rt2.spawn(async move {
-                        let mut client = SipClient::new(cfg, tx, audio_sel);
-                        match client.start().await {
-                            Ok(()) => {
-                                let mut s = lock_unpoisoned(&state3);
-                                if s.connect_gen == my_gen {
-                                    s.sip_client = Some(Arc::new(client));
-                                } else {
-                                    // Disconnected or reconnected while connecting; abort stale client
-                                    drop(s);
-                                    client.stop_silent();
-                                }
-                            }
-                            Err(e) => {
-                                let is_current = lock_unpoisoned(&state3).connect_gen == my_gen;
-                                if is_current {
-                                    let err = format!("[-] SIP start failed: {}", e);
-                                    log::error!("{}", err);
-                                    slint::invoke_from_event_loop(move || {
-                                        if let Some(ui) = ui_w.upgrade() {
-                                            append_log(&ui, &err);
-                                            ui.set_sip_state(0);
-                                            ui.set_busy(false);
-                                        }
-                                    }).ok();
-                                }
-                            }
-                        }
-                    });
-                }
-            }
+            spawn_sip_connect(&rt2, &state2, &ui_weak2, &sip_event_tx2);
         });
     }
 
     // ── Callback: Disconnect SIP ──────────────────────────────────────────
     {
+        let rt2 = Arc::clone(&rt);
         let state2 = Arc::clone(&state);
         let ui_weak2 = ui_weak.clone();
         ui.on_disconnect_sip(move || {
-            let client_opt = {
+            let (client_opt, my_gen) = {
                 let mut s = lock_unpoisoned(&state2);
                 s.connect_gen = s.connect_gen.wrapping_add(1);
                 s.active_call_incoming = false;
-                s.sip_client.take()
+                (s.sip_client.take(), s.connect_gen)
             };
             if let Some(client) = client_opt {
-                client.stop();
-            }
-            if let Some(ui) = ui_weak2.upgrade() {
+                if let Some(ui) = ui_weak2.upgrade() {
+                    ui.set_sip_state(0);
+                    ui.set_busy(true);
+                    ui.set_incoming_caller("".into());
+                    append_log(&ui, "[*] Disconnecting SIP…");
+                }
+                let ui_w = ui_weak2.clone();
+                let state3 = Arc::clone(&state2);
+                rt2.spawn(async move {
+                    client.disconnect().await;
+                    let is_current = lock_unpoisoned(&state3).connect_gen == my_gen;
+                    slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = ui_w.upgrade() {
+                            if is_current {
+                                ui.set_busy(false);
+                            }
+                            append_log(&ui, "[*] SIP disconnected.");
+                        }
+                    })
+                    .ok();
+                });
+            } else if let Some(ui) = ui_weak2.upgrade() {
                 ui.set_sip_state(0);
                 ui.set_busy(false);
                 ui.set_incoming_caller("".into());
@@ -888,17 +795,199 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    // ── Single-shot startup: Check Router → Zero-OTP → Connect ───────────
+    {
+        let router_ip = ui.get_router_ip().trim().to_string();
+        ui.set_busy(true);
+        ui.set_router_check_state(1);
+        log_both(&ui, &format!("[*] Startup: checking router {}…", router_ip));
+
+        let rt_startup = Arc::clone(&rt);
+        let state_startup = Arc::clone(&state);
+        let ui_weak_startup = ui_weak.clone();
+        let tx_startup = sip_event_tx.clone();
+        rt.spawn(async move {
+            match check_router_status(&router_ip).await {
+                Ok(val) => {
+                    let pretty = serde_json::to_string_pretty(&val)
+                        .unwrap_or_else(|_| val.to_string());
+                    let msg = format!("[+] Router:\n{}", pretty);
+                    log::info!("{}", msg);
+                    let uw = ui_weak_startup.clone();
+                    slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = uw.upgrade() {
+                            ui.set_router_check_state(2);
+                            ui.set_provision_state(1);
+                            append_log(&ui, &msg);
+                            append_log(&ui, "[*] Startup: attempting Zero-OTP provisioning…");
+                        }
+                    })
+                    .ok();
+                }
+                Err(e) => {
+                    let msg = format!("[-] Startup router check failed: {}", e);
+                    log::error!("{}", msg);
+                    let uw = ui_weak_startup.clone();
+                    slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = uw.upgrade() {
+                            ui.set_router_check_state(3);
+                            ui.set_busy(false);
+                            append_log(&ui, &msg);
+                        }
+                    })
+                    .ok();
+                    return;
+                }
+            }
+
+            let progress_ui = ui_weak_startup.clone();
+            match provision_zero_otp(&router_ip, move |msg| {
+                log::info!("{}", msg);
+                let uw = progress_ui.clone();
+                slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = uw.upgrade() {
+                        append_log(&ui, &msg);
+                    }
+                })
+                .ok();
+            })
+            .await
+            {
+                Ok(cfg) if cfg.is_valid() => {
+                    let display = cfg.display_number().to_string();
+                    {
+                        let mut s = lock_unpoisoned(&state_startup);
+                        s.config = Some(cfg);
+                        s.otp_session = None;
+                    }
+                    log::info!("[+] Startup Zero-OTP succeeded; connecting SIP…");
+                    let uw = ui_weak_startup.clone();
+                    slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = uw.upgrade() {
+                            ui.set_has_config(true);
+                            ui.set_provision_state(4);
+                            ui.set_otp_visible(false);
+                            ui.set_landline_number(display.as_str().into());
+                            append_log(&ui, "[+] Credentials ready (in memory only).");
+                            spawn_sip_connect(&rt_startup, &state_startup, &uw, &tx_startup);
+                        }
+                    })
+                    .ok();
+                }
+                Ok(_) => {
+                    let err = "[-] Startup provisioning returned incomplete credentials.";
+                    log::error!("{}", err);
+                    let uw = ui_weak_startup.clone();
+                    slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = uw.upgrade() {
+                            append_log(&ui, err);
+                            ui.set_provision_state(5);
+                            ui.set_busy(false);
+                        }
+                    })
+                    .ok();
+                }
+                Err(e) => {
+                    let err = format!("[-] Startup Zero-OTP failed: {}", e);
+                    log::error!("{}", err);
+                    let uw = ui_weak_startup.clone();
+                    slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = uw.upgrade() {
+                            append_log(&ui, &err);
+                            ui.set_provision_state(5);
+                            ui.set_busy(false);
+                        }
+                    })
+                    .ok();
+                }
+            }
+        });
+    }
+
     // ── Run Slint event loop (blocking) ───────────────────────────────────
     ui.run()?;
 
     // ── Cleanup on close ──────────────────────────────────────────────────
-    if let Ok(mut s) = state.lock() {
-        if let Some(client) = s.sip_client.take() {
-            client.stop();
-        }
+    let client_opt = state.lock().ok().and_then(|mut s| s.sip_client.take());
+    if let Some(client) = client_opt {
+        rt.block_on(client.disconnect());
     }
 
     Ok(())
+}
+
+// ─── Helper: start a SIP connection (shared by Connect button and startup) ───
+
+fn spawn_sip_connect(
+    rt: &Arc<tokio::runtime::Runtime>,
+    state: &Arc<Mutex<AppState>>,
+    ui_weak: &slint::Weak<AppWindow>,
+    sip_event_tx: &mpsc::UnboundedSender<SipEvent>,
+) {
+    let cfg_opt = lock_unpoisoned(state).config.clone();
+    let ui_w = ui_weak.clone();
+    let state3 = Arc::clone(state);
+    let tx = sip_event_tx.clone();
+
+    match cfg_opt {
+        None => {
+            if let Some(ui) = ui_w.upgrade() {
+                append_log(&ui, "[-] No credentials. Please provision first.");
+                ui.set_busy(false);
+            }
+        }
+        Some(cfg) if !cfg.is_valid() => {
+            if let Some(ui) = ui_w.upgrade() {
+                append_log(&ui, "[-] Incomplete SIP credentials. Please re-provision.");
+                ui.set_busy(false);
+            }
+        }
+        Some(cfg) => {
+            let (my_gen, audio_sel) = {
+                let mut s = lock_unpoisoned(state);
+                s.connect_gen = s.connect_gen.wrapping_add(1);
+                if let Some(old_client) = s.sip_client.take() {
+                    old_client.stop_silent();
+                }
+                s.active_call_incoming = false;
+                (s.connect_gen, Arc::clone(&s.audio_selection))
+            };
+            if let Some(ui) = ui_w.upgrade() {
+                ui.set_busy(true);
+                append_log(&ui, "[*] Connecting SIP…");
+            }
+            rt.spawn(async move {
+                let mut client = SipClient::new(cfg, tx, audio_sel);
+                match client.start().await {
+                    Ok(()) => {
+                        let mut s = lock_unpoisoned(&state3);
+                        if s.connect_gen == my_gen {
+                            s.sip_client = Some(Arc::new(client));
+                        } else {
+                            // Disconnected or reconnected while connecting; abort stale client
+                            drop(s);
+                            client.stop_silent();
+                        }
+                    }
+                    Err(e) => {
+                        let is_current = lock_unpoisoned(&state3).connect_gen == my_gen;
+                        if is_current {
+                            let err = format!("[-] SIP start failed: {}", e);
+                            log::error!("{}", err);
+                            slint::invoke_from_event_loop(move || {
+                                if let Some(ui) = ui_w.upgrade() {
+                                    append_log(&ui, &err);
+                                    ui.set_sip_state(0);
+                                    ui.set_busy(false);
+                                }
+                            })
+                            .ok();
+                        }
+                    }
+                }
+            });
+        }
+    }
 }
 
 // ─── Helper: append a line to the log text property ─────────────────────────

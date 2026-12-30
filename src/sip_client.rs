@@ -35,6 +35,7 @@ const MAX_SIP_CONTENT_LENGTH: usize = 64 * 1024; // 64 KiB
 const MAX_SIP_BUFFER_BYTES: usize = 128 * 1024; // 128 KiB
 const MAX_REGISTER_AUTH_RETRIES: u32 = 2;
 const DEFAULT_REGISTER_EXPIRES_SECS: u64 = 3600;
+const DEREGISTER_TIMEOUT: Duration = Duration::from_secs(2);
 const ALLOW_METHODS: &str =
     "PRACK, INVITE, ACK, BYE, CANCEL, UPDATE, INFO, SUBSCRIBE, NOTIFY, REFER, MESSAGE, OPTIONS";
 const SUPPORTED_TAGS: &str = "replaces, 100rel, timer, norefersub";
@@ -791,6 +792,55 @@ fn format_register_contact(cfg: &SipConfig, local_ip: &str, local_sip_port: u16)
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_register_msg(
+    cfg: &SipConfig,
+    local_ip: &str,
+    local_sip_port: u16,
+    cseq: u32,
+    tag: &str,
+    call_id: &str,
+    expires: u64,
+    auth_header: Option<&str>,
+) -> String {
+    let proxy_host = resolve_proxy_host(cfg);
+    let public_uri = cfg.public_sip_uri();
+    let contact = format_register_contact(cfg, local_ip, local_sip_port);
+    let mut req = format!(
+        "REGISTER sip:{proxy}:{pport};transport=tls SIP/2.0\r\n\
+         Via: SIP/2.0/TLS {lip}:{lport};branch={branch};rport\r\n\
+         {route}\
+         From: <{public_uri}>;tag={tag}\r\n\
+         To: <{public_uri}>\r\n\
+         Call-ID: {cid}\r\n\
+         CSeq: {cseq} REGISTER\r\n\
+         Contact: {contact}\r\n\
+         Max-Forwards: 70\r\n\
+         User-Agent: {ua}\r\n\
+         Expires: {expires}\r\n",
+        proxy = proxy_host,
+        pport = cfg.proxy_port,
+        lip = local_ip,
+        lport = local_sip_port,
+        branch = new_branch(),
+        route = default_route_header(proxy_host, cfg.proxy_port),
+        public_uri = public_uri,
+        tag = tag,
+        cid = call_id,
+        cseq = cseq,
+        contact = contact,
+        ua = USER_AGENT,
+        expires = expires,
+    );
+
+    if let Some(auth) = auth_header {
+        req.push_str(&format!("Authorization: {}\r\n", auth));
+    }
+
+    req.push_str("Content-Length: 0\r\n\r\n");
+    req
+}
+
 fn format_invite_contact(cfg: &SipConfig, local_ip: &str, local_sip_port: u16) -> String {
     format!(
         "<sip:{}@{}:{};transport=tls>;+sip.instance=\"{}\";ob",
@@ -1103,6 +1153,21 @@ async fn send_sip(writer: &Arc<AsyncMutex<Option<TlsWriter>>>, raw: &str) -> Res
     Ok(())
 }
 
+enum StopCmd {
+    /// Immediate teardown (used when replacing a stale client during reconnect).
+    Abort,
+    /// Graceful teardown: hang up any active call and send de-REGISTER (Expires: 0)
+    /// if registered, then notify completion.
+    Graceful(tokio::sync::oneshot::Sender<()>),
+}
+
+enum SipMsgOutcome {
+    None,
+    Registered(u64),
+    RegisterFailed,
+    DeregisterDone,
+}
+
 // ─── SIP client ───────────────────────────────────────────────────────────────
 
 pub struct SipClient {
@@ -1117,7 +1182,7 @@ pub struct SipClient {
     rtp_session: Arc<Mutex<Option<RtpSession>>>,
     audio_selection: Arc<Mutex<AudioSelection>>,
     writer: Arc<AsyncMutex<Option<TlsWriter>>>,
-    stop_tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+    stop_tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<StopCmd>>>>,
 }
 
 impl SipClient {
@@ -1182,41 +1247,16 @@ impl SipClient {
 
     fn build_register(&mut self, auth_header: Option<&str>) -> String {
         self.cseq += 1;
-        let proxy_host = self.proxy_host();
-        let public_uri = self.cfg.public_sip_uri();
-        let contact = format_register_contact(&self.cfg, &self.local_ip, self.local_sip_port);
-        let mut req = format!(
-            "REGISTER sip:{proxy}:{pport};transport=tls SIP/2.0\r\n\
-             Via: SIP/2.0/TLS {lip}:{lport};branch={branch};rport\r\n\
-             {route}\
-             From: <{public_uri}>;tag={tag}\r\n\
-             To: <{public_uri}>\r\n\
-             Call-ID: {cid}\r\n\
-             CSeq: {cseq} REGISTER\r\n\
-             Contact: {contact}\r\n\
-             Max-Forwards: 70\r\n\
-             User-Agent: {ua}\r\n\
-             Expires: 3600\r\n",
-            proxy = proxy_host,
-            pport = self.cfg.proxy_port,
-            lip = self.local_ip,
-            lport = self.local_sip_port,
-            branch = new_branch(),
-            route = default_route_header(proxy_host, self.cfg.proxy_port),
-            public_uri = public_uri,
-            tag = self.tag,
-            cid = self.call_id,
-            cseq = self.cseq,
-            contact = contact,
-            ua = USER_AGENT,
-        );
-
-        if let Some(auth) = auth_header {
-            req.push_str(&format!("Authorization: {}\r\n", auth));
-        }
-
-        req.push_str("Content-Length: 0\r\n\r\n");
-        req
+        build_register_msg(
+            &self.cfg,
+            &self.local_ip,
+            self.local_sip_port,
+            self.cseq,
+            &self.tag,
+            &self.call_id,
+            DEFAULT_REGISTER_EXPIRES_SECS,
+            auth_header,
+        )
     }
 
     /// Start the SIP client: open TLS connection to port 5068, send REGISTER, start listen loop.
@@ -1264,7 +1304,7 @@ impl SipClient {
             sip_instance_value(&self.cfg)
         ));
 
-        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<StopCmd>();
         *lock_unpoisoned(&self.stop_tx) = Some(stop_tx);
 
         // Clone everything needed for the listen loop task
@@ -1281,54 +1321,115 @@ impl SipClient {
         let call_id = self.call_id.clone();
 
         tokio::spawn(async move {
+            let mut stop_rx = Some(stop_rx);
             let mut read_buf = vec![0u8; 8192];
             let mut stream_buf: Vec<u8> = Vec::new();
             let mut reg_auth_retries: u32 = 0;
+            let mut registered = false;
+            let mut deregistering = false;
+            let mut dereg_done_tx: Option<tokio::sync::oneshot::Sender<()>> = None;
             let mut reg_refresh_secs: u64 = (DEFAULT_REGISTER_EXPIRES_SECS * 4) / 5;
             let reg_sleep = tokio::time::sleep(Duration::from_secs(reg_refresh_secs));
             tokio::pin!(reg_sleep);
+            let dereg_sleep = tokio::time::sleep(Duration::from_secs(86400));
+            tokio::pin!(dereg_sleep);
 
             loop {
                 tokio::select! {
-                    stop_result = &mut stop_rx => {
-                        match stop_result {
-                            Ok(()) => log::info!("SIP listen loop stopping (stop requested)"),
-                            Err(_) => log::info!("SIP listen loop stopping (client dropped)"),
+                    stop_result = async {
+                        match stop_rx.as_mut() {
+                            Some(rx) => rx.await,
+                            None => std::future::pending().await,
                         }
+                    } => {
+                        stop_rx = None;
+                        match stop_result {
+                            Ok(StopCmd::Abort) => {
+                                log::info!("SIP listen loop stopping (abort requested)");
+                                break;
+                            }
+                            Ok(StopCmd::Graceful(done_tx)) => {
+                                log::info!("SIP listen loop stopping (graceful disconnect requested)");
+                                let mut send_failed = false;
+                                if let Some((kind, raw)) = take_call_teardown_action(&call_arc, &cfg, &local_ip, local_sip_port) {
+                                    stop_rtp(&rtp_arc);
+                                    match tokio::time::timeout(DEREGISTER_TIMEOUT, send_sip(&writer_clone, &raw)).await {
+                                        Ok(Ok(())) => {
+                                            let msg = format!("[*] {} sent before disconnect", kind);
+                                            log::info!("{}", msg);
+                                            let _ = event_tx.send(SipEvent::Log(msg));
+                                        }
+                                        Ok(Err(e)) => {
+                                            log::warn!("Failed to send {} on disconnect: {}", kind, e);
+                                            send_failed = true;
+                                        }
+                                        Err(_) => {
+                                            log::warn!("Timed out sending {} on disconnect", kind);
+                                            send_failed = true;
+                                        }
+                                    }
+                                } else {
+                                    stop_rtp(&rtp_arc);
+                                }
+
+                                if registered && !send_failed {
+                                    deregistering = true;
+                                    reg_auth_retries = 0;
+                                    cseq += 1;
+                                    let dereg = build_register_msg(
+                                        &cfg,
+                                        &local_ip,
+                                        local_sip_port,
+                                        cseq,
+                                        &tag,
+                                        &call_id,
+                                        0,
+                                        None,
+                                    );
+                                    match tokio::time::timeout(DEREGISTER_TIMEOUT, send_sip(&writer_clone, &dereg)).await {
+                                        Ok(Ok(())) => {
+                                            let msg = "[*] Sending de-REGISTER (Expires: 0)…".to_string();
+                                            log::info!("{}", msg);
+                                            let _ = event_tx.send(SipEvent::Log(msg));
+                                            dereg_done_tx = Some(done_tx);
+                                            dereg_sleep.as_mut().reset(tokio::time::Instant::now() + DEREGISTER_TIMEOUT);
+                                            continue;
+                                        }
+                                        Ok(Err(e)) => {
+                                            log::warn!("Failed to send de-REGISTER: {}", e);
+                                        }
+                                        Err(_) => {
+                                            log::warn!("Timed out sending de-REGISTER");
+                                        }
+                                    }
+                                }
+                                let _ = done_tx.send(());
+                                break;
+                            }
+                            Err(_) => {
+                                log::info!("SIP listen loop stopping (client dropped)");
+                                break;
+                            }
+                        }
+                    }
+                    _ = &mut dereg_sleep, if deregistering => {
+                        let msg = "[!] De-REGISTER timed out; closing connection.".to_string();
+                        log::warn!("{}", msg);
+                        let _ = event_tx.send(SipEvent::Log(msg));
                         break;
                     }
-                    _ = &mut reg_sleep => {
+                    _ = &mut reg_sleep, if !deregistering => {
                         cseq += 1;
                         reg_auth_retries = 0;
-                        let proxy_host = resolve_proxy_host(&cfg);
-                        let public_uri = cfg.public_sip_uri();
-                        let contact = format_register_contact(&cfg, &local_ip, local_sip_port);
-                        let req = format!(
-                            "REGISTER sip:{proxy}:{pport};transport=tls SIP/2.0\r\n\
-                             Via: SIP/2.0/TLS {lip}:{lport};branch={branch};rport\r\n\
-                             {route}\
-                             From: <{public_uri}>;tag={tag}\r\n\
-                             To: <{public_uri}>\r\n\
-                             Call-ID: {cid}\r\n\
-                             CSeq: {cseq} REGISTER\r\n\
-                             Contact: {contact}\r\n\
-                             Max-Forwards: 70\r\n\
-                             User-Agent: {ua}\r\n\
-                             Expires: {exp}\r\n\
-                             Content-Length: 0\r\n\r\n",
-                            proxy = proxy_host,
-                            pport = cfg.proxy_port,
-                            lip = local_ip,
-                            lport = local_sip_port,
-                            branch = new_branch(),
-                            route = default_route_header(proxy_host, cfg.proxy_port),
-                            public_uri = public_uri,
-                            tag = tag,
-                            cid = call_id,
-                            cseq = cseq,
-                            contact = contact,
-                            ua = USER_AGENT,
-                            exp = DEFAULT_REGISTER_EXPIRES_SECS,
+                        let req = build_register_msg(
+                            &cfg,
+                            &local_ip,
+                            local_sip_port,
+                            cseq,
+                            &tag,
+                            &call_id,
+                            DEFAULT_REGISTER_EXPIRES_SECS,
+                            None,
                         );
                         if let Err(e) = send_sip(&writer_clone, &req).await {
                             log::error!("SIP re-REGISTER failed: {}", e);
@@ -1343,21 +1444,28 @@ impl SipClient {
                     result = reader.read(&mut read_buf) => {
                         match result {
                             Ok(0) => {
-                                log::warn!("SIP TLS connection closed by remote host");
-                                stop_rtp(&rtp_arc);
-                                let _ = event_tx.send(SipEvent::Error("SIP TLS connection closed by router".to_string()));
-                                let _ = event_tx.send(SipEvent::StateChanged(SipState::Offline));
+                                if deregistering {
+                                    log::info!("SIP TLS connection closed by remote host during de-REGISTER");
+                                } else {
+                                    log::warn!("SIP TLS connection closed by remote host");
+                                    stop_rtp(&rtp_arc);
+                                    let _ = event_tx.send(SipEvent::Error("SIP TLS connection closed by router".to_string()));
+                                    let _ = event_tx.send(SipEvent::StateChanged(SipState::Offline));
+                                }
                                 break;
                             }
                             Ok(len) => {
                                 if stream_buf.len().saturating_add(len) > MAX_SIP_BUFFER_BYTES {
                                     log::error!("SIP stream buffer exceeded {} bytes", MAX_SIP_BUFFER_BYTES);
-                                    stop_rtp(&rtp_arc);
-                                    let _ = event_tx.send(SipEvent::Error("SIP receive buffer overflow".to_string()));
-                                    let _ = event_tx.send(SipEvent::StateChanged(SipState::Offline));
+                                    if !deregistering {
+                                        stop_rtp(&rtp_arc);
+                                        let _ = event_tx.send(SipEvent::Error("SIP receive buffer overflow".to_string()));
+                                        let _ = event_tx.send(SipEvent::StateChanged(SipState::Offline));
+                                    }
                                     break;
                                 }
                                 stream_buf.extend_from_slice(&read_buf[..len]);
+                                let mut done_dereg = false;
                                 loop {
                                     match extract_next_sip_message(&mut stream_buf) {
                                         Ok(Some(raw)) => {
@@ -1368,7 +1476,7 @@ impl SipClient {
                                             );
                                             let msg = parse_sip_message(&raw);
                                             log_parsed_sip_message(&msg);
-                                            let updated_expires = handle_sip_message(
+                                            let outcome = handle_sip_message(
                                                 msg,
                                                 &writer_clone,
                                                 &cfg,
@@ -1376,6 +1484,7 @@ impl SipClient {
                                                 local_sip_port,
                                                 &mut cseq,
                                                 &mut reg_auth_retries,
+                                                deregistering,
                                                 &tag,
                                                 &call_id,
                                                 &call_arc,
@@ -1383,35 +1492,59 @@ impl SipClient {
                                                 &audio_sel_arc,
                                                 &event_tx,
                                             ).await;
-                                            if let Some(exp_secs) = updated_expires {
-                                                reg_refresh_secs = ((exp_secs * 4) / 5).max(60);
-                                                reg_sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(reg_refresh_secs));
+                                            match outcome {
+                                                SipMsgOutcome::Registered(exp_secs) => {
+                                                    registered = true;
+                                                    reg_refresh_secs = ((exp_secs * 4) / 5).max(60);
+                                                    reg_sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(reg_refresh_secs));
+                                                }
+                                                SipMsgOutcome::RegisterFailed => {
+                                                    registered = false;
+                                                }
+                                                SipMsgOutcome::DeregisterDone => {
+                                                    done_dereg = true;
+                                                    break;
+                                                }
+                                                SipMsgOutcome::None => {}
                                             }
                                         }
                                         Ok(None) => break,
                                         Err(e) => {
                                             log::error!("SIP framing error: {}", e);
-                                            stop_rtp(&rtp_arc);
-                                            let _ = event_tx.send(SipEvent::Error(e.to_string()));
-                                            let _ = event_tx.send(SipEvent::StateChanged(SipState::Offline));
-                                            *writer_clone.lock().await = None;
-                                            return;
+                                            if !deregistering {
+                                                stop_rtp(&rtp_arc);
+                                                let _ = event_tx.send(SipEvent::Error(e.to_string()));
+                                                let _ = event_tx.send(SipEvent::StateChanged(SipState::Offline));
+                                            }
+                                            done_dereg = true;
+                                            break;
                                         }
                                     }
                                 }
+                                if done_dereg {
+                                    break;
+                                }
                             }
                             Err(e) => {
-                                log::error!("SIP recv error: {}", e);
-                                stop_rtp(&rtp_arc);
-                                let _ = event_tx.send(SipEvent::Error(format!("SIP recv error: {}", e)));
-                                let _ = event_tx.send(SipEvent::StateChanged(SipState::Offline));
+                                if deregistering {
+                                    log::info!("SIP recv error during de-REGISTER: {}", e);
+                                } else {
+                                    log::error!("SIP recv error: {}", e);
+                                    stop_rtp(&rtp_arc);
+                                    let _ = event_tx.send(SipEvent::Error(format!("SIP recv error: {}", e)));
+                                    let _ = event_tx.send(SipEvent::StateChanged(SipState::Offline));
+                                }
                                 break;
                             }
                         }
                     }
                 }
             }
+            stop_rtp(&rtp_arc);
             *writer_clone.lock().await = None;
+            if let Some(done_tx) = dereg_done_tx {
+                let _ = done_tx.send(());
+            }
         });
 
         Ok(())
@@ -1611,27 +1744,61 @@ impl SipClient {
         Ok(())
     }
 
-    /// Stop SIP client and emit an Offline state event.
-    pub fn stop(&self) {
-        self.stop_internal(true);
+    /// Gracefully tear down any active call, send de-REGISTER (`Expires: 0`) if registered,
+    /// and stop the SIP listen loop within `DEREGISTER_TIMEOUT`.
+    pub async fn disconnect(&self) {
+        let done_rx = lock_unpoisoned(&self.stop_tx).take().map(|tx| {
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            let _ = tx.send(StopCmd::Graceful(done_tx));
+            done_rx
+        });
+        if let Some(rx) = done_rx {
+            if tokio::time::timeout(DEREGISTER_TIMEOUT + Duration::from_millis(500), rx)
+                .await
+                .is_err()
+            {
+                log::warn!("SIP graceful disconnect timed out");
+            }
+        }
+        stop_rtp(&self.rtp_session);
+        *self.writer.lock().await = None;
     }
 
-    /// Stop SIP client without emitting an Offline state event (used when replacing a stale client).
+    /// Stop SIP client immediately without sending BYE/de-REGISTER or emitting Offline
+    /// (used when replacing a stale client during reconnect).
     pub fn stop_silent(&self) {
-        self.stop_internal(false);
-    }
-
-    fn stop_internal(&self, emit_offline: bool) {
         if let Some(tx) = lock_unpoisoned(&self.stop_tx).take() {
-            let _ = tx.send(());
+            let _ = tx.send(StopCmd::Abort);
         }
         stop_rtp(&self.rtp_session);
         if let Ok(mut w) = self.writer.try_lock() {
             *w = None;
         }
-        if emit_offline {
-            self.emit(SipEvent::StateChanged(SipState::Offline));
+    }
+}
+
+fn take_call_teardown_action(
+    call_arc: &Arc<Mutex<Option<CallInfo>>>,
+    cfg: &SipConfig,
+    local_ip: &str,
+    local_sip_port: u16,
+) -> Option<(&'static str, String)> {
+    let mut guard = lock_unpoisoned(call_arc);
+    let call = guard.take()?;
+    match call.state {
+        CallDialogState::Confirmed => {
+            let mut bye_call = call;
+            bye_call.cseq += 1;
+            Some(("BYE", build_bye_msg(&bye_call, cfg, local_ip, local_sip_port)))
         }
+        CallDialogState::Calling | CallDialogState::Early => {
+            Some(("CANCEL", build_cancel_msg(&call, cfg, local_ip, local_sip_port)))
+        }
+        CallDialogState::IncomingRinging => Some((
+            "603 Decline",
+            build_incoming_final_error(&call, 603, "Decline"),
+        )),
+        CallDialogState::Terminating => None,
     }
 }
 
@@ -1646,13 +1813,14 @@ async fn handle_sip_message(
     local_sip_port: u16,
     cseq: &mut u32,
     reg_auth_retries: &mut u32,
+    deregistering: bool,
     tag: &str,
     call_id: &str,
     call_arc: &Arc<Mutex<Option<CallInfo>>>,
     rtp_arc: &Arc<Mutex<Option<RtpSession>>>,
     audio_selection: &Arc<Mutex<AudioSelection>>,
     event_tx: &mpsc::UnboundedSender<SipEvent>,
-) -> Option<u64> {
+) -> SipMsgOutcome {
     let log = |msg: &str| {
         log::info!("{}", msg);
         let _ = event_tx.send(SipEvent::Log(msg.to_string()));
@@ -1661,7 +1829,86 @@ async fn handle_sip_message(
         let _ = event_tx.send(e);
     };
     let public_uri = cfg.public_sip_uri();
-    let proxy_host = resolve_proxy_host(cfg);
+
+    if deregistering {
+        if let Some(code) = msg.status_code {
+            let (_, cseq_meth) =
+                extract_cseq(msg.headers.get("cseq").map(String::as_str).unwrap_or(""));
+            if cseq_meth == "REGISTER" {
+                match code {
+                    401 => {
+                        if *reg_auth_retries >= MAX_REGISTER_AUTH_RETRIES {
+                            log("[-] De-REGISTER 401 auth failed repeatedly — closing connection.");
+                            return SipMsgOutcome::DeregisterDone;
+                        }
+                        if let Some(www_auth) = msg.headers.get("www-authenticate").cloned() {
+                            *reg_auth_retries += 1;
+                            log("[*] De-REGISTER 401 — sending authenticated de-REGISTER…");
+                            let auth_params = parse_auth_header(&www_auth);
+                            let auth_realm = auth_params
+                                .get("realm")
+                                .cloned()
+                                .unwrap_or_else(|| cfg.realm.clone());
+                            *cseq += 1;
+                            let uri = format!("sip:{}", auth_realm);
+                            let auth_header = build_digest_auth_header(
+                                &cfg.username,
+                                &auth_realm,
+                                &cfg.password,
+                                "REGISTER",
+                                &uri,
+                                &auth_params,
+                            );
+                            let req = build_register_msg(
+                                cfg,
+                                local_ip,
+                                local_sip_port,
+                                *cseq,
+                                tag,
+                                call_id,
+                                0,
+                                Some(&auth_header),
+                            );
+                            match tokio::time::timeout(DEREGISTER_TIMEOUT, send_sip(writer, &req))
+                                .await
+                            {
+                                Ok(Ok(())) => return SipMsgOutcome::None,
+                                Ok(Err(e)) => {
+                                    log(&format!("[-] Failed to send auth de-REGISTER: {}", e));
+                                    return SipMsgOutcome::DeregisterDone;
+                                }
+                                Err(_) => {
+                                    log("[-] Timed out sending auth de-REGISTER");
+                                    return SipMsgOutcome::DeregisterDone;
+                                }
+                            }
+                        }
+                        return SipMsgOutcome::DeregisterDone;
+                    }
+                    200 => {
+                        log("[+] SIP de-registered.");
+                        return SipMsgOutcome::DeregisterDone;
+                    }
+                    c if c >= 300 => {
+                        let detail = format_error_detail(&msg);
+                        log(&format!(
+                            "[*] De-REGISTER response: {} {}{}",
+                            c,
+                            msg.status_text,
+                            if detail.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" ({})", detail)
+                            }
+                        ));
+                        return SipMsgOutcome::DeregisterDone;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        return SipMsgOutcome::None;
+    }
 
     match msg.status_code {
         Some(code) => {
@@ -1676,7 +1923,7 @@ async fn handle_sip_message(
                             log("[-] REGISTER 401 auth failed repeatedly — stopping retries.");
                             emit(SipEvent::StateChanged(SipState::Offline));
                             emit(SipEvent::Error("401 Unauthorized (check credentials)".to_string()));
-                            return None;
+                            return SipMsgOutcome::RegisterFailed;
                         }
                         if let Some(www_auth) = msg.headers.get("www-authenticate").cloned() {
                             *reg_auth_retries += 1;
@@ -1688,7 +1935,6 @@ async fn handle_sip_message(
                                 .cloned()
                                 .unwrap_or_else(|| cfg.realm.clone());
                             *cseq += 1;
-                            let contact = format_register_contact(cfg, local_ip, local_sip_port);
                             let uri = format!("sip:{}", auth_realm);
                             let auth_header = build_digest_auth_header(
                                 &cfg.username,
@@ -1698,33 +1944,15 @@ async fn handle_sip_message(
                                 &uri,
                                 &auth_params,
                             );
-                            let req = format!(
-                                "REGISTER sip:{proxy}:{pport};transport=tls SIP/2.0\r\n\
-                                 Via: SIP/2.0/TLS {lip}:{lport};branch={branch};rport\r\n\
-                                 {route}\
-                                 From: <{public_uri}>;tag={tag}\r\n\
-                                 To: <{public_uri}>\r\n\
-                                 Call-ID: {cid}\r\n\
-                                 CSeq: {cseq} REGISTER\r\n\
-                                 Contact: {contact}\r\n\
-                                 Authorization: {auth_header}\r\n\
-                                 Max-Forwards: 70\r\n\
-                                 User-Agent: {ua}\r\n\
-                                 Expires: 3600\r\n\
-                                 Content-Length: 0\r\n\r\n",
-                                proxy = proxy_host,
-                                pport = cfg.proxy_port,
-                                lip = local_ip,
-                                lport = local_sip_port,
-                                branch = new_branch(),
-                                route = default_route_header(proxy_host, cfg.proxy_port),
-                                public_uri = public_uri,
-                                tag = tag,
-                                cid = call_id,
-                                cseq = cseq,
-                                contact = contact,
-                                auth_header = auth_header,
-                                ua = USER_AGENT,
+                            let req = build_register_msg(
+                                cfg,
+                                local_ip,
+                                local_sip_port,
+                                *cseq,
+                                tag,
+                                call_id,
+                                DEFAULT_REGISTER_EXPIRES_SECS,
+                                Some(&auth_header),
                             );
                             if let Err(e) = send_sip(writer, &req).await {
                                 log(&format!("[-] Failed to send auth REGISTER: {}", e));
@@ -1741,7 +1969,7 @@ async fn handle_sip_message(
                             .unwrap_or(DEFAULT_REGISTER_EXPIRES_SECS);
                         log("[+] SIP Registered! Landline is online.");
                         emit(SipEvent::StateChanged(SipState::Online));
-                        return Some(expires);
+                        return SipMsgOutcome::Registered(expires);
                     }
                     c if c >= 300 => {
                         let detail = format_error_detail(&msg);
@@ -1757,6 +1985,7 @@ async fn handle_sip_message(
                         ));
                         emit(SipEvent::StateChanged(SipState::Offline));
                         emit(SipEvent::Error(format!("{} {}", c, msg.status_text)));
+                        return SipMsgOutcome::RegisterFailed;
                     }
                     _ => {}
                 },
@@ -2012,7 +2241,7 @@ async fn handle_sip_message(
                             }
                         };
                         if !matched_call {
-                            return None;
+                            return SipMsgOutcome::None;
                         }
                         stop_rtp(rtp_arc);
 
@@ -2134,7 +2363,7 @@ async fn handle_sip_message(
                     ));
                     let resp = build_response_status(&msg, 481, "Call/Transaction Does Not Exist", None);
                     let _ = send_sip(writer, &resp).await;
-                    return None;
+                    return SipMsgOutcome::None;
                 }
                 let contact = format_invite_contact(cfg, local_ip, local_sip_port);
                 if let Some(ref ans) = sdp_answer {
@@ -2564,7 +2793,7 @@ async fn handle_sip_message(
             _ => {}
         },
     }
-    None
+    SipMsgOutcome::None
 }
 
 // ─── Outgoing message builders ───────────────────────────────────────────────
@@ -3238,5 +3467,105 @@ mod tests {
                 mode: 7
             }
         );
+    }
+
+    #[test]
+    fn test_build_register_msg_deregister_and_auth() {
+        let cfg = SipConfig {
+            username: "912200001111@mu.wln.ims.jio.com".to_string(),
+            realm: "mu.wln.ims.jio.com".to_string(),
+            proxy: "192.168.29.1".to_string(),
+            proxy_port: 5068,
+            public_id: "sip:+912200001111@mu.wln.ims.jio.com".to_string(),
+            client_mac: "00:11:22:33:44:55".to_string(),
+            ..Default::default()
+        };
+
+        let reg = build_register_msg(&cfg, "192.168.29.10", 55000, 1, "tag1", "cid1@192.168.29.10", 3600, None);
+        let dereg = build_register_msg(
+            &cfg,
+            "192.168.29.10",
+            55000,
+            4,
+            "tag1",
+            "cid1@192.168.29.10",
+            0,
+            Some("Digest username=\"u\""),
+        );
+
+        assert!(reg.contains("Expires: 3600\r\n"));
+        assert!(!reg.contains("Authorization:"));
+        assert!(dereg.contains("CSeq: 4 REGISTER\r\n"));
+        assert!(dereg.contains("Expires: 0\r\n"));
+        assert!(dereg.contains("Authorization: Digest username=\"u\"\r\n"));
+        assert!(dereg.contains("Call-ID: cid1@192.168.29.10\r\n"));
+        assert!(dereg.contains("From: <sip:+912200001111@mu.wln.ims.jio.com>;tag=tag1\r\n"));
+
+        let expected_contact = format_register_contact(&cfg, "192.168.29.10", 55000);
+        assert!(reg.contains(&format!("Contact: {}\r\n", expected_contact)));
+        assert!(dereg.contains(&format!("Contact: {}\r\n", expected_contact)));
+    }
+
+    #[test]
+    fn test_take_call_teardown_action() {
+        let cfg = SipConfig {
+            username: "912200001111@mu.wln.ims.jio.com".to_string(),
+            realm: "mu.wln.ims.jio.com".to_string(),
+            proxy: "192.168.29.1".to_string(),
+            proxy_port: 5068,
+            public_id: "sip:+912200001111@mu.wln.ims.jio.com".to_string(),
+            ..Default::default()
+        };
+        let mk_call = |direction, state| CallInfo {
+            direction,
+            call_id: "c1@192.168.29.10".to_string(),
+            remote_display: "09000012345".to_string(),
+            req_uri: "sip:09000012345@mu.wln.ims.jio.com".to_string(),
+            local_uri: "sip:+912200001111@mu.wln.ims.jio.com".to_string(),
+            remote_uri: "sip:09000012345@mu.wln.ims.jio.com".to_string(),
+            from_tag: "ftag".to_string(),
+            to_tag: Some("ttag".to_string()),
+            remote_contact: None,
+            record_routes: Vec::new(),
+            cseq: 10,
+            invite_cseq: 10,
+            invite_branch: "z9hG4bKinv".to_string(),
+            auth_sent: false,
+            state,
+            local_rtp_port: 52000,
+            sdp_sess_id: 1,
+            sdp_sess_ver: 1,
+            incoming_invite_via: vec!["SIP/2.0/TLS 192.168.29.1:5068;branch=z9hG4bKin1;rport".to_string()],
+            incoming_invite_from: "<sip:09000012345@mu.wln.ims.jio.com>;tag=rt".to_string(),
+            incoming_invite_to: "<sip:+912200001111@mu.wln.ims.jio.com>;tag=lt".to_string(),
+            incoming_invite_cseq: "1 INVITE".to_string(),
+            incoming_invite_branch: Some("z9hG4bKin1".to_string()),
+            incoming_sdp_offer: None,
+            incoming_require_100rel: false,
+            incoming_rseq: 0,
+            incoming_session_expires: None,
+            incoming_require_timer: false,
+            negotiated_rtp: None,
+        };
+
+        let call_arc = Arc::new(Mutex::new(Some(mk_call(CallDirection::Outgoing, CallDialogState::Confirmed))));
+        let (kind, msg) = take_call_teardown_action(&call_arc, &cfg, "192.168.29.10", 55000).unwrap();
+        assert_eq!(kind, "BYE");
+        assert!(msg.contains("CSeq: 11 BYE\r\n"));
+        assert!(call_arc.lock().unwrap().is_none());
+
+        *call_arc.lock().unwrap() = Some(mk_call(CallDirection::Outgoing, CallDialogState::Calling));
+        let (kind, msg) = take_call_teardown_action(&call_arc, &cfg, "192.168.29.10", 55000).unwrap();
+        assert_eq!(kind, "CANCEL");
+        assert!(msg.contains("CSeq: 10 CANCEL\r\n"));
+        assert!(msg.contains("branch=z9hG4bKinv"));
+
+        *call_arc.lock().unwrap() = Some(mk_call(CallDirection::Incoming, CallDialogState::IncomingRinging));
+        let (kind, msg) = take_call_teardown_action(&call_arc, &cfg, "192.168.29.10", 55000).unwrap();
+        assert_eq!(kind, "603 Decline");
+        assert!(msg.starts_with("SIP/2.0 603 Decline\r\n"));
+
+        *call_arc.lock().unwrap() = Some(mk_call(CallDirection::Outgoing, CallDialogState::Terminating));
+        assert!(take_call_teardown_action(&call_arc, &cfg, "192.168.29.10", 55000).is_none());
     }
 }

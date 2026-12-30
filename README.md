@@ -13,7 +13,7 @@ A native Windows desktop softphone application replicating the behavior of [`arn
 - **AMR-WB / AMR-NB SDP Negotiation**: Advertises Jio-required codecs (AMR-WB 16kHz, AMR-NB 8kHz, PCMA/PCMU fallback) in SDP.
 - **RTP Engine**: RFC 3550 RTP audio stream manager with NAT keepalive silence framing.
 - **Slint Desktop GUI**: Responsive dialpad, live status pill (Offline, Registering, Online, In-Call), provisioning controls, and a scrollable real-time activity log.
-- **Cross-Compatible Config**: Saves credentials to `jio_sip_config.json` and `.env`, matching the Python implementation.
+- **In-Memory Credentials**: SIP credentials stay in memory for the current session instead of being written to disk.
 
 ---
 
@@ -27,7 +27,7 @@ d:\Py_Scripts\jVoIP-rs\
 │   └── app.slint       # Slint GUI definition
 └── src/
     ├── main.rs         # Application entry point & Slint ↔ Tokio bridge
-    ├── config.rs       # Credential persistence (jio_sip_config.json & .env)
+    ├── config.rs       # In-memory SIP configuration model
     ├── crypto.rs       # djb2 hash, MAC generator & Digest MD5 auth
     ├── provisioner.rs  # Router status check & WAP XML provisioning client
     ├── sip_client.rs   # SIP User Agent (UDP socket, message parser, auth)
@@ -63,14 +63,15 @@ The compiled standalone binary will be available at:
 1. **Connect to Jio Wi-Fi / Ethernet**:
    Make sure your laptop is connected to your Jio router network (`192.168.29.1`).
 2. **Launch the App**:
-   Run `cargo run` or double click `jvoip-rs.exe`.
-3. **Provision Credentials**:
-   - Click **`⚡ Auto-Provision (Zero-OTP)`**.
-   - The app simulates a Jio Set-Top Box on port 8443, extracts your SIP username and password, and saves them to `jio_sip_config.json`.
+   Run `cargo run` or double click `jvoip-rs.exe`. On startup, the app automatically performs a single-shot router check, Zero-OTP provisioning, and SIP connection attempt.
+3. **Manual Provisioning (if startup fails)**:
+   - If your router uses a different IP, update it and click **`Check Router`**.
+   - Click **`⚡ Auto-Provision (Zero-OTP)`** to retry in-memory STB provisioning on port 8443.
    - If your router requires SMS verification, click **`SMS OTP`**, enter the received code, and submit.
 4. **Connect Landline**:
-   - Once provisioned, click **`Connect`** to register with the local IMS server on port 5068.
+   - If not already connected automatically, click **`Connect`** to register with the local IMS server on port 5068.
    - The status indicator will turn **Green (Online)**.
+   - Clicking **`Disconnect`** or closing the app tears down any active call (`BYE`/`CANCEL`/`603 Decline`) and sends a SIP de-`REGISTER` (`Expires: 0`).
 5. **Place Calls**:
    - Use the on-screen dialpad or type a 10-digit number.
    - Click **`Call`** to place the call.

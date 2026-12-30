@@ -3,6 +3,13 @@
 //! (`voxr-codec`) + system audio I/O via `cpal` (default or user-selected
 //! Bluetooth / wired / USB microphone and speaker).
 
+use amr_nb::{
+    rfc4867 as amr_nb_rtp, Decoder as AmrNbDecoder, Dtx as AmrNbDtx, Encoder as AmrNbEncoder,
+    Mode as AmrNbMode,
+};
+use amr_wb::{
+    rfc4867 as amr_wb_rtp, Decoder as AmrWbDecoder, Encoder as AmrWbEncoder, Mode as AmrWbMode,
+};
 use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, Sample, SampleFormat, Stream, StreamConfig};
@@ -14,17 +21,9 @@ use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
 use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
-use amr_nb::{
-    Decoder as AmrNbDecoder, Dtx as AmrNbDtx, Encoder as AmrNbEncoder, Mode as AmrNbMode,
-    rfc4867 as amr_nb_rtp,
-};
-use amr_wb::{
-    Decoder as AmrWbDecoder, Encoder as AmrWbEncoder, Mode as AmrWbMode,
-    rfc4867 as amr_wb_rtp,
-};
 use voxr_codec::g711::{G711Config, PcmaDecoder, PcmaEncoder, PcmuDecoder, PcmuEncoder};
 use voxr_codec::resample::{ResampleQuality, StreamingResampler};
-use voxr_codec::{PacketDecoder, PacketEncoder, f32_to_i16, i16_to_f32};
+use voxr_codec::{f32_to_i16, i16_to_f32, PacketDecoder, PacketEncoder};
 
 pub const DEFAULT_DEVICE_LABEL: &str = "System Default";
 const JITTER_PREBUFFER_FRAMES: usize = 3; // 60 ms @ 20 ms/frame
@@ -65,12 +64,20 @@ impl AudioCodec {
             AudioCodec::AmrNb { octet_align, mode } => format!(
                 "AMR/8000 (mode={}, {})",
                 mode,
-                if *octet_align { "octet-align" } else { "bw-eff" }
+                if *octet_align {
+                    "octet-align"
+                } else {
+                    "bw-eff"
+                }
             ),
             AudioCodec::AmrWb { octet_align, mode } => format!(
                 "AMR-WB/16000 (mode={}, {})",
                 mode,
-                if *octet_align { "octet-align" } else { "bw-eff" }
+                if *octet_align {
+                    "octet-align"
+                } else {
+                    "bw-eff"
+                }
             ),
             AudioCodec::Pcma => "PCMA/8000".to_string(),
             AudioCodec::Pcmu => "PCMU/8000".to_string(),
@@ -248,8 +255,11 @@ fn emit_log(cb: &LogCallback, msg: impl Into<String>) {
 #[derive(Debug, Clone)]
 pub struct RtpHeader {
     pub payload_type: u8,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub seq: u16,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub timestamp: u32,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub ssrc: u32,
 }
 
@@ -370,9 +380,9 @@ impl CodecEncoder {
     fn encode_rtp_payload(&mut self, pcm: &[i16], out: &mut [u8]) -> Result<usize> {
         match self {
             CodecEncoder::AmrNb(enc, mode, packing) => {
-                let frame_pcm: &[i16; 160] = pcm
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("AMR-NB expected 160 samples, got {}", pcm.len()))?;
+                let frame_pcm: &[i16; 160] = pcm.try_into().map_err(|_| {
+                    anyhow::anyhow!("AMR-NB expected 160 samples, got {}", pcm.len())
+                })?;
                 let frame = enc.encode(*mode, frame_pcm);
                 let payload = amr_nb_rtp::write_rtp(None, &[frame], *packing)
                     .map_err(|e| anyhow::anyhow!("AMR-NB RTP pack error: {}", e))?;
@@ -383,9 +393,9 @@ impl CodecEncoder {
                 Ok(payload.len())
             }
             CodecEncoder::AmrWb(enc, mode, packing) => {
-                let frame_pcm: &[i16; 320] = pcm
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("AMR-WB expected 320 samples, got {}", pcm.len()))?;
+                let frame_pcm: &[i16; 320] = pcm.try_into().map_err(|_| {
+                    anyhow::anyhow!("AMR-WB expected 320 samples, got {}", pcm.len())
+                })?;
                 let frame = enc.encode(*mode, frame_pcm);
                 let payload = amr_wb_rtp::write_rtp(None, &[frame], *packing)
                     .map_err(|e| anyhow::anyhow!("AMR-WB RTP pack error: {}", e))?;
@@ -533,7 +543,7 @@ impl BiquadLowPass {
 
 enum AudioResampler {
     Passthrough,
-    Exact(StreamingResampler),
+    Exact(Box<StreamingResampler>),
     Linear {
         step: f64,
         pos: f64,
@@ -550,7 +560,7 @@ impl AudioResampler {
             return AudioResampler::Passthrough;
         }
         if let Ok(sr) = StreamingResampler::new(from_rate, to_rate, ResampleQuality::Voip) {
-            return AudioResampler::Exact(sr);
+            return AudioResampler::Exact(Box::new(sr));
         }
         let (lp_in, lp_out) = if from_rate > to_rate {
             let cutoff = to_rate as f32 * 0.42;
@@ -783,7 +793,10 @@ fn open_input_stream(
         anyhow::bail!("Audio device '{}' reported invalid sample rate 0 Hz", name);
     }
     let channels = config.channels.max(1) as usize;
-    let desc = format!("{} ({} Hz, {} ch, {:?})", name, dev_rate, channels, sample_format);
+    let desc = format!(
+        "{} ({} Hz, {} ch, {:?})",
+        name, dev_rate, channels, sample_format
+    );
 
     let max_samples = (target_rate as usize * MAX_TX_BUFFER_MS) / 1000;
     let mut resampler = AudioResampler::new(dev_rate, target_rate);
@@ -890,7 +903,10 @@ fn open_output_stream(
         anyhow::bail!("Audio device '{}' reported invalid sample rate 0 Hz", name);
     }
     let channels = config.channels.max(1) as usize;
-    let desc = format!("{} ({} Hz, {} ch, {:?})", name, dev_rate, channels, sample_format);
+    let desc = format!(
+        "{} ({} Hz, {} ch, {:?})",
+        name, dev_rate, channels, sample_format
+    );
 
     let prebuffer_samples = frame_samples * JITTER_PREBUFFER_FRAMES;
     let max_out_fifo = (dev_rate as usize * MAX_RX_BUFFER_MS) / 1000;
@@ -907,7 +923,10 @@ fn open_output_stream(
 
     let err_log = Arc::clone(&log_cb);
     let err_fn = move |err: cpal::StreamError| {
-        emit_log(&err_log, format!("[-] [AUDIO] Speaker stream error: {}", err));
+        emit_log(
+            &err_log,
+            format!("[-] [AUDIO] Speaker stream error: {}", err),
+        );
     };
 
     let mut next_mono = move |needed_frames: usize, dst: &mut Vec<f32>| {
@@ -1375,7 +1394,11 @@ mod tests {
             .collect();
         let mut rtp = [0u8; 256];
         let n = enc.encode_rtp_payload(&pcm, &mut rtp).unwrap();
-        assert!(n > 2, "expected non-empty AMR-NB RFC 4867 payload, got {}", n);
+        assert!(
+            n > 2,
+            "expected non-empty AMR-NB RFC 4867 payload, got {}",
+            n
+        );
         // CMR=15 in upper nibble -> 0xF0
         assert_eq!(rtp[0] >> 4, 15);
         let mut decoded = Vec::new();

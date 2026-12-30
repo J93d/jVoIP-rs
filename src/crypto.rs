@@ -119,6 +119,7 @@ fn md5_hex(input: &str) -> String {
 /// HA1 = MD5(username:realm:password)
 /// HA2 = MD5(method:uri)
 /// response = MD5(HA1:nonce:HA2)
+#[cfg(test)]
 pub fn digest_md5_response(
     username: &str,
     realm: &str,
@@ -127,7 +128,9 @@ pub fn digest_md5_response(
     uri: &str,
     nonce: &str,
 ) -> String {
-    digest_md5_response_full(username, realm, password, method, uri, nonce, None, None, None)
+    digest_md5_response_full(
+        username, realm, password, method, uri, nonce, None, None, None,
+    )
 }
 
 /// Compute the RFC 2617 Digest MD5 response with optional `qop=auth` support:

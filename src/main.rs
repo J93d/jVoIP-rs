@@ -126,15 +126,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             if let Some(ui) = ui_weak3.upgrade() {
                                 append_log(&ui, &msg);
                             }
-                        }).ok();
+                        })
+                        .ok();
                     }
                     SipEvent::StateChanged(state) => {
                         let code: i32 = match state {
-                            SipState::Offline     => 0,
+                            SipState::Offline => 0,
                             SipState::Registering => 1,
-                            SipState::Online      => 2,
-                            SipState::InCall      => 3,
-                            SipState::Ringing     => 4,
+                            SipState::Online => 2,
+                            SipState::InCall => 3,
+                            SipState::Ringing => 4,
                         };
                         if code == 0 {
                             lock_unpoisoned(&state_evt).active_call_incoming = false;
@@ -147,7 +148,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 ui.set_busy(false);
                             }
-                        }).ok();
+                        })
+                        .ok();
                     }
                     SipEvent::IncomingCall { from, call_id } => {
                         lock_unpoisoned(&state_evt).active_call_incoming = true;
@@ -160,7 +162,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 ui.set_incoming_caller(caller.as_str().into());
                                 ui.set_sip_state(4);
                             }
-                        }).ok();
+                        })
+                        .ok();
                     }
                     SipEvent::CallConnected => {
                         slint::invoke_from_event_loop(move || {
@@ -169,7 +172,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 ui.set_incoming_caller("".into());
                                 ui.set_sip_state(3);
                             }
-                        }).ok();
+                        })
+                        .ok();
                     }
                     SipEvent::CallEnded => {
                         let was_incoming = {
@@ -189,7 +193,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     ui.set_dial_number("".into());
                                 }
                             }
-                        }).ok();
+                        })
+                        .ok();
                     }
                     SipEvent::Error(msg) => {
                         let err = format!("[-] Error: {}", msg);
@@ -197,7 +202,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             if let Some(ui) = ui_weak3.upgrade() {
                                 append_log(&ui, &err);
                             }
-                        }).ok();
+                        })
+                        .ok();
                     }
                 }
             }
@@ -224,18 +230,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let ui_w2 = ui_w.clone();
             rt2.spawn(async move {
                 let progress_ui = ui_w2.clone();
-                let result = provision_zero_otp(
-                    &router_ip,
-                    move |msg| {
-                        log::info!("{}", msg);
-                        let uw = progress_ui.clone();
-                        slint::invoke_from_event_loop(move || {
-                            if let Some(ui) = uw.upgrade() {
-                                append_log(&ui, &msg);
-                            }
-                        }).ok();
-                    },
-                ).await;
+                let result = provision_zero_otp(&router_ip, move |msg| {
+                    log::info!("{}", msg);
+                    let uw = progress_ui.clone();
+                    slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = uw.upgrade() {
+                            append_log(&ui, &msg);
+                        }
+                    })
+                    .ok();
+                })
+                .await;
 
                 let uw = ui_w.clone();
                 match result {
@@ -256,7 +261,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 append_log(&ui, "[+] Credentials ready (in memory only).");
                                 ui.set_busy(false);
                             }
-                        }).ok();
+                        })
+                        .ok();
                     }
                     Err(e) => {
                         let err = format!("[-] Provisioning failed: {}", e);
@@ -267,7 +273,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 ui.set_provision_state(5);
                                 ui.set_busy(false);
                             }
-                        }).ok();
+                        })
+                        .ok();
                     }
                 }
             });
@@ -298,9 +305,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     log::info!("{}", msg);
                     let uw = progress_ui.clone();
                     slint::invoke_from_event_loop(move || {
-                        if let Some(ui) = uw.upgrade() { append_log(&ui, &msg); }
-                    }).ok();
-                }).await;
+                        if let Some(ui) = uw.upgrade() {
+                            append_log(&ui, &msg);
+                        }
+                    })
+                    .ok();
+                })
+                .await;
                 match result {
                     Ok(OtpTriggerResult::OtpSent(session)) => {
                         lock_unpoisoned(&state3).otp_session = Some(session);
@@ -310,7 +321,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 ui.set_provision_state(3);
                                 ui.set_busy(false);
                             }
-                        }).ok();
+                        })
+                        .ok();
                     }
                     Ok(OtpTriggerResult::AlreadyProvisioned(cfg)) => {
                         let display = cfg.display_number().to_string();
@@ -325,7 +337,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 append_log(&ui, "[+] Credentials ready (in memory only).");
                                 ui.set_busy(false);
                             }
-                        }).ok();
+                        })
+                        .ok();
                     }
                     Err(e) => {
                         let err = format!("[-] OTP request failed: {}", e);
@@ -337,7 +350,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 ui.set_otp_visible(false);
                                 ui.set_busy(false);
                             }
-                        }).ok();
+                        })
+                        .ok();
                     }
                 }
             });
@@ -358,7 +372,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let session_opt = lock_unpoisoned(&state3).otp_session.clone();
             let Some(session) = session_opt else {
                 if let Some(ui) = ui_w.upgrade() {
-                    log_both(&ui, "[-] No active OTP session cookie. Click 'SMS OTP' first.");
+                    log_both(
+                        &ui,
+                        "[-] No active OTP session cookie. Click 'SMS OTP' first.",
+                    );
                     ui.set_provision_state(5);
                     ui.set_busy(false);
                 }
@@ -366,7 +383,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             if session.router_ip != router_ip {
                 if let Some(ui) = ui_w.upgrade() {
-                    log_both(&ui, "[-] Router IP changed since OTP request. Click 'SMS OTP' again.");
+                    log_both(
+                        &ui,
+                        "[-] Router IP changed since OTP request. Click 'SMS OTP' again.",
+                    );
                     ui.set_provision_state(5);
                     ui.set_busy(false);
                 }
@@ -390,17 +410,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let ui_w2 = ui_w.clone();
             rt2.spawn(async move {
                 let progress_ui = ui_w2.clone();
-                let result = verify_otp(
-                    &session,
-                    &otp_str,
-                    move |msg| {
-                        log::info!("{}", msg);
-                        let uw = progress_ui.clone();
-                        slint::invoke_from_event_loop(move || {
-                            if let Some(ui) = uw.upgrade() { append_log(&ui, &msg); }
-                        }).ok();
-                    },
-                ).await;
+                let result = verify_otp(&session, &otp_str, move |msg| {
+                    log::info!("{}", msg);
+                    let uw = progress_ui.clone();
+                    slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = uw.upgrade() {
+                            append_log(&ui, &msg);
+                        }
+                    })
+                    .ok();
+                })
+                .await;
 
                 let uw = ui_w.clone();
                 match result {
@@ -422,7 +442,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 append_log(&ui, "[+] OTP provisioning success (in memory only)!");
                                 ui.set_busy(false);
                             }
-                        }).ok();
+                        })
+                        .ok();
                     }
                     Err(e) => {
                         let err = format!("[-] OTP provisioning failed: {}", e);
@@ -433,7 +454,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 ui.set_provision_state(5);
                                 ui.set_busy(false);
                             }
-                        }).ok();
+                        })
+                        .ok();
                     }
                 }
             });
@@ -455,8 +477,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             rt2.spawn(async move {
                 match check_router_status(&router_ip).await {
                     Ok(val) => {
-                        let pretty = serde_json::to_string_pretty(&val)
-                            .unwrap_or_else(|_| val.to_string());
+                        let pretty =
+                            serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
                         let msg = format!("[+] Router:\n{}", pretty);
                         log::info!("{}", msg);
                         slint::invoke_from_event_loop(move || {
@@ -465,7 +487,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 ui.set_busy(false);
                                 append_log(&ui, &msg);
                             }
-                        }).ok();
+                        })
+                        .ok();
                     }
                     Err(e) => {
                         let msg = format!("[-] Router unreachable: {}", e);
@@ -476,7 +499,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 ui.set_busy(false);
                                 append_log(&ui, &msg);
                             }
-                        }).ok();
+                        })
+                        .ok();
                     }
                 }
             });
@@ -573,7 +597,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             append_log(&ui, &err);
                             ui.set_sip_state(2);
                         }
-                    }).ok();
+                    })
+                    .ok();
                 }
             });
         });
@@ -632,7 +657,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 ui.set_incoming_caller("".into());
                                 ui.set_sip_state(2);
                             }
-                        }).ok();
+                        })
+                        .ok();
                     }
                 });
             }
@@ -665,7 +691,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             if let Some(ui) = ui_w.upgrade() {
                                 append_log(&ui, &err);
                             }
-                        }).ok();
+                        })
+                        .ok();
                     }
                 });
             } else if let Some(ui) = ui_w.upgrade() {
@@ -790,7 +817,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             if let Some(ui) = ui_weak2.upgrade() {
                 ui.set_mic_muted(muted);
-                append_log(&ui, if muted { "[AUDIO] Mic muted." } else { "[AUDIO] Mic unmuted." });
+                append_log(
+                    &ui,
+                    if muted {
+                        "[AUDIO] Mic muted."
+                    } else {
+                        "[AUDIO] Mic unmuted."
+                    },
+                );
             }
         });
     }
@@ -809,8 +843,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         rt.spawn(async move {
             match check_router_status(&router_ip).await {
                 Ok(val) => {
-                    let pretty = serde_json::to_string_pretty(&val)
-                        .unwrap_or_else(|_| val.to_string());
+                    let pretty =
+                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
                     let msg = format!("[+] Router:\n{}", pretty);
                     log::info!("{}", msg);
                     let uw = ui_weak_startup.clone();

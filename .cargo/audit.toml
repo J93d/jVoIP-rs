@@ -2,9 +2,4 @@
 # Used both locally (`cargo audit`) and in CI.
 
 [advisories]
-ignore = [
-    # zbus 5.19.0 (RUSTSEC-2026-0724, medium): Linux/Unix-only transitive dep
-    # pulled by slint -> i-slint-backend-winit/i-slint-core. Not compiled on
-    # Windows (x86_64-pc-windows-msvc). Remove once zbus updates to >=5.19.1.
-    "RUSTSEC-2026-0724",
-]
+ignore = []

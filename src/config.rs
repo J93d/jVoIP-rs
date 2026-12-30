@@ -31,10 +31,7 @@ impl SipConfig {
 
     /// User part of `username` without any trailing `@domain` (prevents double `@realm` in SIP URIs).
     pub fn sip_user_part(&self) -> &str {
-        self.username
-            .split('@')
-            .next()
-            .unwrap_or(&self.username)
+        self.username.split('@').next().unwrap_or(&self.username)
     }
 
     /// Public SIP URI (`public_user_identity` from provisioning, e.g. `sip:+91...@mu.wln.ims.jio.com`).
@@ -96,7 +93,10 @@ mod tests {
             realm: "mu.wln.ims.jio.com".to_string(),
             ..Default::default()
         };
-        assert_eq!(fallback.public_sip_uri(), "sip:912200001111@mu.wln.ims.jio.com");
+        assert_eq!(
+            fallback.public_sip_uri(),
+            "sip:912200001111@mu.wln.ims.jio.com"
+        );
         assert_eq!(fallback.public_user_part(), "912200001111");
     }
 }

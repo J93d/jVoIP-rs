@@ -322,7 +322,9 @@ fn decode_chunked(input: &str) -> String {
 
 fn parse_http_response(raw: &str) -> Result<HttpResponse> {
     if raw.is_empty() {
-        return Err(anyhow!("Router closed TLS connection without sending a response"));
+        return Err(anyhow!(
+            "Router closed TLS connection without sending a response"
+        ));
     }
 
     let (head, raw_body) = if let Some(idx) = raw.find("\r\n\r\n") {
@@ -442,7 +444,11 @@ fn raw_tls_get_blocking(
                 if !buf.is_empty() {
                     break;
                 }
-                return Err(anyhow!("Timed out waiting for response from router ({}:{})", host, port));
+                return Err(anyhow!(
+                    "Timed out waiting for response from router ({}:{})",
+                    host,
+                    port
+                ));
             }
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                 // Common on older TLS servers closing without close_notify.
@@ -482,7 +488,7 @@ async fn https_get_with_fallback(
     cookie: Option<&str>,
 ) -> Result<HttpResponse> {
     let host = router_ip.to_string();
-    let path_query = format!("/?{}", url.splitn(2, '?').nth(1).unwrap_or(""));
+    let path_query = format!("/?{}", url.split_once('?').map(|(_, q)| q).unwrap_or(""));
     let cookie_owned = cookie.map(|s| s.to_string());
     tokio::task::spawn_blocking(move || {
         raw_tls_get_blocking(
@@ -564,7 +570,10 @@ pub fn parse_wap_provisioning_entries(xml: &str) -> Result<Vec<WapParam>> {
                 }
             }
             Ok(Event::End(ref e)) => {
-                if e.local_name().as_ref().eq_ignore_ascii_case(b"characteristic") {
+                if e.local_name()
+                    .as_ref()
+                    .eq_ignore_ascii_case(b"characteristic")
+                {
                     section_stack.pop();
                 }
             }
@@ -578,6 +587,7 @@ pub fn parse_wap_provisioning_entries(xml: &str) -> Result<Vec<WapParam>> {
 }
 
 /// Parse the OMA/WAP XML provisioning document to extract SIP credentials.
+#[cfg(test)]
 pub fn parse_wap_provisioning_doc(xml: &str) -> Result<HashMap<String, String>> {
     let entries = parse_wap_provisioning_entries(xml)?;
     let mut params: HashMap<String, String> = HashMap::new();
@@ -588,7 +598,10 @@ pub fn parse_wap_provisioning_doc(xml: &str) -> Result<HashMap<String, String>> 
 }
 
 fn format_wap_entries_for_log(entries: &[WapParam]) -> String {
-    let mut out = format!("[*] Parsed WAP provisioning doc ({} params):", entries.len());
+    let mut out = format!(
+        "[*] Parsed WAP provisioning doc ({} params):",
+        entries.len()
+    );
     let mut seen: HashMap<String, String> = HashMap::new();
     for entry in entries {
         let key = entry.name.to_lowercase();
@@ -657,8 +670,14 @@ pub fn build_sip_config(
             .get("home_network_domain_name")
             .cloned()
             .unwrap_or(realm),
-        public_id: params.get("public_user_identity").cloned().unwrap_or_default(),
-        private_id: params.get("private_user_identity").cloned().unwrap_or_default(),
+        public_id: params
+            .get("public_user_identity")
+            .cloned()
+            .unwrap_or_default(),
+        private_id: params
+            .get("private_user_identity")
+            .cloned()
+            .unwrap_or_default(),
         router_ip: router_ip.to_string(),
         client_mac: client_mac.to_string(),
         msisdn: msisdn_hint.unwrap_or_default(),
@@ -757,7 +776,10 @@ pub async fn provision_zero_otp(
 
     if resp_plain.is_wap_doc() {
         let cfg = parse_config_from_xml(&resp_plain.body, router_ip, &mac, msisdn_hint)?;
-        progress(format!("[+] Provisioning success! Username: {}", cfg.username));
+        progress(format!(
+            "[+] Provisioning success! Username: {}",
+            cfg.username
+        ));
         return Ok(cfg);
     }
 
@@ -772,7 +794,10 @@ pub async fn provision_zero_otp(
 
     if resp_add.is_wap_doc() {
         let cfg = parse_config_from_xml(&resp_add.body, router_ip, &mac, msisdn_hint)?;
-        progress(format!("[+] Provisioning success! Username: {}", cfg.username));
+        progress(format!(
+            "[+] Provisioning success! Username: {}",
+            cfg.username
+        ));
         return Ok(cfg);
     }
 
@@ -822,7 +847,10 @@ pub async fn trigger_otp(
 
     let masked_number = resp.header("x-amn").map(|s| s.to_string());
     if let Some(ref masked) = masked_number {
-        progress(format!("[+] OTP SMS sent to {} (session cookie captured).", masked));
+        progress(format!(
+            "[+] OTP SMS sent to {} (session cookie captured).",
+            masked
+        ));
     } else {
         progress(format!(
             "[+] OTP trigger accepted (HTTP {}, session cookie captured).",
@@ -868,7 +896,10 @@ pub async fn verify_otp(
         &session.client_mac,
         session.msisdn_hint.clone(),
     )?;
-    progress(format!("[+] Provisioning success! Username: {}", cfg.username));
+    progress(format!(
+        "[+] Provisioning success! Username: {}",
+        cfg.username
+    ));
     Ok(cfg)
 }
 
@@ -954,10 +985,12 @@ mod tests {
         let complete_cl = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n12345";
         assert!(is_http_response_complete(complete_cl));
 
-        let complete_zero = b"HTTP/1.1 200 OK\r\nSet-Cookie: WITRCSeConfigCookie=abc\r\nContent-Length: 0\r\n\r\n";
+        let complete_zero =
+            b"HTTP/1.1 200 OK\r\nSet-Cookie: WITRCSeConfigCookie=abc\r\nContent-Length: 0\r\n\r\n";
         assert!(is_http_response_complete(complete_zero));
 
-        let complete_chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        let complete_chunked =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
         assert!(is_http_response_complete(complete_chunked));
     }
 

@@ -9,7 +9,7 @@ mod provisioner;
 mod rtp_audio;
 mod sip_client;
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::Result;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
@@ -18,11 +18,16 @@ use tokio::sync::mpsc;
 use config::{load_config, save_config, SipConfig, CONFIG_FILE};
 use provisioner::{
     check_router_status, provision_zero_otp, trigger_otp, verify_otp, OtpSession, OtpTriggerResult,
+    ROUTER_DEFAULT_IP,
 };
 use rtp_audio::{list_audio_devices, AudioSelection, DEFAULT_DEVICE_LABEL};
 use sip_client::{SipClient, SipEvent, SipState};
 
 slint::include_modules!();
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 // ─── Shared app state ─────────────────────────────────────────────────────────
 
@@ -31,6 +36,8 @@ struct AppState {
     config: Option<SipConfig>,
     otp_session: Option<OtpSession>,
     audio_selection: Arc<Mutex<AudioSelection>>,
+    connect_gen: u64,
+    active_call_incoming: bool,
 }
 
 // ─── Main ─────────────────────────────────────────────────────────────────────
@@ -49,10 +56,20 @@ fn install_panic_hook() {
             "[PANIC ts={} thread={}] {}\nbacktrace:\n{}\n\n",
             ts, thread_name, info, bt
         );
+        let crash_path = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("crash.log")))
+            .unwrap_or_else(|| std::path::PathBuf::from("crash.log"));
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open("crash.log")
+            .open(&crash_path)
+            .or_else(|_| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(std::env::temp_dir().join("jvoip-rs-crash.log"))
+            })
         {
             use std::io::Write;
             let _ = f.write_all(msg.as_bytes());
@@ -80,13 +97,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ── Create the Slint window ───────────────────────────────────────────
     let ui = AppWindow::new()?;
+    ui.set_app_version(env!("CARGO_PKG_VERSION").into());
     let ui_weak = ui.as_weak();
 
     // ── Populate UI from saved config if available ────────────────────────
     if let Some(ref cfg) = initial_config {
-        ui.set_has_config(true);
+        ui.set_has_config(cfg.is_valid());
         ui.set_landline_number(cfg.display_number().into());
-        ui.set_router_ip(cfg.router_ip.as_str().into());
+        let router_ip = if cfg.router_ip.trim().is_empty() {
+            ROUTER_DEFAULT_IP
+        } else {
+            cfg.router_ip.trim()
+        };
+        ui.set_router_ip(router_ip.into());
         append_log(&ui, &format!("[+] Loaded config for {}", cfg.display_number()));
     }
 
@@ -97,6 +120,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         config: initial_config,
         otp_session: None,
         audio_selection: Arc::clone(&audio_selection),
+        connect_gen: 0,
+        active_call_incoming: false,
     }));
 
     // ── Populate initial audio devices (default + Bluetooth/wired) ───────
@@ -108,6 +133,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ── SIP event → UI bridge (runs in a Tokio task, posts to Slint) ─────
     {
         let ui_weak2 = ui_weak.clone();
+        let state_evt = Arc::clone(&state);
         rt.spawn(async move {
             while let Some(event) = sip_event_rx.recv().await {
                 let ui_weak3 = ui_weak2.clone();
@@ -127,18 +153,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             SipState::InCall      => 3,
                             SipState::Ringing     => 4,
                         };
+                        if code == 0 {
+                            lock_unpoisoned(&state_evt).active_call_incoming = false;
+                        }
                         slint::invoke_from_event_loop(move || {
                             if let Some(ui) = ui_weak3.upgrade() {
                                 ui.set_sip_state(code);
                                 if code == 0 {
-                                    ui.set_provision_state(0);
                                     ui.set_incoming_caller("".into());
                                 }
                                 ui.set_busy(false);
                             }
                         }).ok();
                     }
-                    SipEvent::IncomingCall { from, .. } => {
+                    SipEvent::IncomingCall { from, call_id } => {
+                        lock_unpoisoned(&state_evt).active_call_incoming = true;
+                        log::info!("[~] Incoming call {} from {}", call_id, from);
                         let msg = format!("[~] Incoming call from: {}", from);
                         let caller = from.clone();
                         slint::invoke_from_event_loop(move || {
@@ -159,6 +189,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }).ok();
                     }
                     SipEvent::CallEnded => {
+                        let was_incoming = {
+                            let mut s = lock_unpoisoned(&state_evt);
+                            let v = s.active_call_incoming;
+                            s.active_call_incoming = false;
+                            v
+                        };
                         slint::invoke_from_event_loop(move || {
                             if let Some(ui) = ui_weak3.upgrade() {
                                 append_log(&ui, "[*] Call ended.");
@@ -166,7 +202,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 if ui.get_sip_state() != 0 {
                                     ui.set_sip_state(2);
                                 }
-                                ui.set_dial_number("".into());
+                                if !was_incoming {
+                                    ui.set_dial_number("".into());
+                                }
                             }
                         }).ok();
                     }
@@ -189,7 +227,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let state2 = Arc::clone(&state);
         let ui_weak2 = ui_weak.clone();
         ui.on_provision_zero_otp(move |router_ip| {
-            let router_ip = router_ip.to_string();
+            let router_ip = router_ip.trim().to_string();
             let ui_w = ui_weak2.clone();
             let state3 = Arc::clone(&state2);
 
@@ -232,7 +270,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }).ok();
                         } else {
                             {
-                                let mut s = state3.lock().unwrap();
+                                let mut s = lock_unpoisoned(&state3);
                                 s.config = Some(cfg);
                                 s.otp_session = None;
                             }
@@ -271,10 +309,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let state2 = Arc::clone(&state);
         let ui_weak2 = ui_weak.clone();
         ui.on_request_otp(move |router_ip| {
-            let router_ip = router_ip.to_string();
+            let router_ip = router_ip.trim().to_string();
             let ui_w = ui_weak2.clone();
             let state3 = Arc::clone(&state2);
-            state3.lock().unwrap().otp_session = None;
+            lock_unpoisoned(&state3).otp_session = None;
             if let Some(ui) = ui_w.upgrade() {
                 ui.set_busy(true);
                 ui.set_router_check_state(0);
@@ -294,7 +332,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }).await;
                 match result {
                     Ok(OtpTriggerResult::OtpSent(session)) => {
-                        state3.lock().unwrap().otp_session = Some(session);
+                        lock_unpoisoned(&state3).otp_session = Some(session);
                         slint::invoke_from_event_loop(move || {
                             if let Some(ui) = ui_w2.upgrade() {
                                 ui.set_otp_visible(true);
@@ -316,7 +354,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }).ok();
                         } else {
-                            state3.lock().unwrap().config = Some(cfg);
+                            lock_unpoisoned(&state3).config = Some(cfg);
                             log::info!("[+] Credentials saved!");
                             slint::invoke_from_event_loop(move || {
                                 if let Some(ui) = ui_w2.upgrade() {
@@ -353,12 +391,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let state2 = Arc::clone(&state);
         let ui_weak2 = ui_weak.clone();
         ui.on_provision_with_otp(move |router_ip, otp| {
-            let router_ip = router_ip.to_string();
+            let router_ip = router_ip.trim().to_string();
             let otp_str = otp.to_string();
             let ui_w = ui_weak2.clone();
             let state3 = Arc::clone(&state2);
 
-            let session_opt = state3.lock().unwrap().otp_session.clone();
+            let session_opt = lock_unpoisoned(&state3).otp_session.clone();
             let Some(session) = session_opt else {
                 if let Some(ui) = ui_w.upgrade() {
                     log_both(&ui, "[-] No active OTP session cookie. Click 'SMS OTP' first.");
@@ -421,7 +459,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }).ok();
                         } else {
                             {
-                                let mut s = state3.lock().unwrap();
+                                let mut s = lock_unpoisoned(&state3);
                                 s.config = Some(cfg);
                                 s.otp_session = None;
                             }
@@ -460,7 +498,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let rt2 = Arc::clone(&rt);
         let ui_weak2 = ui_weak.clone();
         ui.on_check_router(move |router_ip| {
-            let router_ip = router_ip.to_string();
+            let router_ip = router_ip.trim().to_string();
             let ui_w = ui_weak2.clone();
             if let Some(ui) = ui_w.upgrade() {
                 ui.set_busy(true);
@@ -505,7 +543,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let ui_weak2 = ui_weak.clone();
         let sip_event_tx2 = sip_event_tx.clone();
         ui.on_connect_sip(move || {
-            let cfg_opt = state2.lock().unwrap().config.clone();
+            let cfg_opt = lock_unpoisoned(&state2).config.clone();
             let ui_w = ui_weak2.clone();
             let state3 = Arc::clone(&state2);
             let tx = sip_event_tx2.clone();
@@ -516,32 +554,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         append_log(&ui, "[-] No credentials. Please provision first.");
                     }
                 }
-                Some(cfg) => {
-                    if let Some(old_client) = state2.lock().unwrap().sip_client.take() {
-                        old_client.stop_silent();
+                Some(cfg) if !cfg.is_valid() => {
+                    if let Some(ui) = ui_w.upgrade() {
+                        append_log(&ui, "[-] Incomplete SIP credentials. Please re-provision.");
                     }
+                }
+                Some(cfg) => {
+                    let (my_gen, audio_sel) = {
+                        let mut s = lock_unpoisoned(&state2);
+                        s.connect_gen = s.connect_gen.wrapping_add(1);
+                        if let Some(old_client) = s.sip_client.take() {
+                            old_client.stop_silent();
+                        }
+                        s.active_call_incoming = false;
+                        (s.connect_gen, Arc::clone(&s.audio_selection))
+                    };
                     if let Some(ui) = ui_w.upgrade() {
                         ui.set_busy(true);
                         append_log(&ui, "[*] Connecting SIP…");
                     }
-                    let audio_sel = Arc::clone(&state2.lock().unwrap().audio_selection);
                     rt2.spawn(async move {
                         let mut client = SipClient::new(cfg, tx, audio_sel);
                         match client.start().await {
                             Ok(()) => {
-                                state3.lock().unwrap().sip_client = Some(Arc::new(client));
+                                let mut s = lock_unpoisoned(&state3);
+                                if s.connect_gen == my_gen {
+                                    s.sip_client = Some(Arc::new(client));
+                                } else {
+                                    // Disconnected or reconnected while connecting; abort stale client
+                                    drop(s);
+                                    client.stop_silent();
+                                }
                             }
                             Err(e) => {
-                                let err = format!("[-] SIP start failed: {}", e);
-                                log::error!("{}", err);
-                                slint::invoke_from_event_loop(move || {
-                                    if let Some(ui) = ui_w.upgrade() {
-                                        append_log(&ui, &err);
-                                        ui.set_sip_state(0);
-                                        ui.set_provision_state(0);
-                                        ui.set_busy(false);
-                                    }
-                                }).ok();
+                                let is_current = lock_unpoisoned(&state3).connect_gen == my_gen;
+                                if is_current {
+                                    let err = format!("[-] SIP start failed: {}", e);
+                                    log::error!("{}", err);
+                                    slint::invoke_from_event_loop(move || {
+                                        if let Some(ui) = ui_w.upgrade() {
+                                            append_log(&ui, &err);
+                                            ui.set_sip_state(0);
+                                            ui.set_busy(false);
+                                        }
+                                    }).ok();
+                                }
                             }
                         }
                     });
@@ -555,14 +612,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let state2 = Arc::clone(&state);
         let ui_weak2 = ui_weak.clone();
         ui.on_disconnect_sip(move || {
-            let client_opt = state2.lock().unwrap().sip_client.take();
+            let client_opt = {
+                let mut s = lock_unpoisoned(&state2);
+                s.connect_gen = s.connect_gen.wrapping_add(1);
+                s.active_call_incoming = false;
+                s.sip_client.take()
+            };
             if let Some(client) = client_opt {
                 client.stop();
             }
             if let Some(ui) = ui_weak2.upgrade() {
                 ui.set_sip_state(0);
-                ui.set_provision_state(0);
-                ui.set_router_check_state(0);
+                ui.set_busy(false);
+                ui.set_incoming_caller("".into());
                 append_log(&ui, "[*] SIP disconnected.");
             }
         });
@@ -574,9 +636,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let state2 = Arc::clone(&state);
         let ui_weak2 = ui_weak.clone();
         ui.on_dial(move |number| {
-            let number = number.to_string();
+            let number = number.trim().to_string();
             let ui_w = ui_weak2.clone();
-            let client_opt = state2.lock().unwrap().sip_client.clone();
+            if number.is_empty() {
+                return;
+            }
+            let client_opt = {
+                let mut s = lock_unpoisoned(&state2);
+                s.active_call_incoming = false;
+                s.sip_client.clone()
+            };
             let Some(client) = client_opt else {
                 if let Some(ui) = ui_w.upgrade() {
                     append_log(&ui, "[-] Not connected to SIP.");
@@ -609,17 +678,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let state2 = Arc::clone(&state);
         let ui_weak2 = ui_weak.clone();
         ui.on_hangup(move || {
-            let client_opt = state2.lock().unwrap().sip_client.clone();
-            if let Some(ui) = ui_weak2.upgrade() {
-                append_log(&ui, "[*] Hanging up…");
-                ui.set_incoming_caller("".into());
-                ui.set_sip_state(2);
-                ui.set_dial_number("".into());
-            }
+            let (client_opt, was_incoming) = {
+                let mut s = lock_unpoisoned(&state2);
+                let inc = s.active_call_incoming;
+                s.active_call_incoming = false;
+                (s.sip_client.clone(), inc)
+            };
             if let Some(client) = client_opt {
+                if let Some(ui) = ui_weak2.upgrade() {
+                    append_log(&ui, "[*] Hanging up…");
+                    ui.set_incoming_caller("".into());
+                    ui.set_sip_state(2);
+                    if !was_incoming {
+                        ui.set_dial_number("".into());
+                    }
+                }
                 rt2.spawn(async move {
                     let _ = client.hangup().await;
                 });
+            } else if let Some(ui) = ui_weak2.upgrade() {
+                ui.set_incoming_caller("".into());
+                ui.set_sip_state(0);
             }
         });
     }
@@ -630,7 +709,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let state2 = Arc::clone(&state);
         let ui_weak2 = ui_weak.clone();
         ui.on_answer(move || {
-            let client_opt = state2.lock().unwrap().sip_client.clone();
+            let client_opt = lock_unpoisoned(&state2).sip_client.clone();
             let ui_w = ui_weak2.clone();
             if let Some(ui) = ui_w.upgrade() {
                 append_log(&ui, "[+] Answering incoming call…");
@@ -659,14 +738,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let state2 = Arc::clone(&state);
         let ui_weak2 = ui_weak.clone();
         ui.on_reject(move || {
-            let client_opt = state2.lock().unwrap().sip_client.clone();
+            let client_opt = {
+                let mut s = lock_unpoisoned(&state2);
+                s.active_call_incoming = false;
+                s.sip_client.clone()
+            };
             let ui_w = ui_weak2.clone();
-            if let Some(ui) = ui_w.upgrade() {
-                append_log(&ui, "[*] Declining incoming call…");
-                ui.set_incoming_caller("".into());
-                ui.set_sip_state(2);
-            }
             if let Some(client) = client_opt {
+                if let Some(ui) = ui_w.upgrade() {
+                    append_log(&ui, "[*] Declining incoming call…");
+                    ui.set_incoming_caller("".into());
+                    ui.set_sip_state(2);
+                }
                 rt2.spawn(async move {
                     if let Err(e) = client.reject().await {
                         let err = format!("[-] Decline failed: {}", e);
@@ -678,6 +761,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }).ok();
                     }
                 });
+            } else if let Some(ui) = ui_w.upgrade() {
+                ui.set_incoming_caller("".into());
+                ui.set_sip_state(0);
             }
         });
     }
@@ -721,7 +807,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let state2 = Arc::clone(&state);
         let ui_weak2 = ui_weak.clone();
         ui.on_refresh_audio_devices(move || {
-            let audio_sel = Arc::clone(&state2.lock().unwrap().audio_selection);
+            let audio_sel = Arc::clone(&lock_unpoisoned(&state2).audio_selection);
             if let Some(ui) = ui_weak2.upgrade() {
                 populate_audio_devices(&ui, &audio_sel);
                 append_log(&ui, "[AUDIO] Refreshed system audio devices.");
@@ -741,8 +827,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Some(name_str.clone())
             };
             let (client_opt, new_sel) = {
-                let s = state2.lock().unwrap();
-                let mut sel = s.audio_selection.lock().unwrap();
+                let s = lock_unpoisoned(&state2);
+                let mut sel = lock_unpoisoned(&s.audio_selection);
                 sel.input_device = chosen;
                 (s.sip_client.clone(), sel.clone())
             };
@@ -767,8 +853,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Some(name_str.clone())
             };
             let (client_opt, new_sel) = {
-                let s = state2.lock().unwrap();
-                let mut sel = s.audio_selection.lock().unwrap();
+                let s = lock_unpoisoned(&state2);
+                let mut sel = lock_unpoisoned(&s.audio_selection);
                 sel.output_device = chosen;
                 (s.sip_client.clone(), sel.clone())
             };
@@ -787,8 +873,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let ui_weak2 = ui_weak.clone();
         ui.on_toggle_mute(move || {
             let (client_opt, muted) = {
-                let s = state2.lock().unwrap();
-                let mut sel = s.audio_selection.lock().unwrap();
+                let s = lock_unpoisoned(&state2);
+                let mut sel = lock_unpoisoned(&s.audio_selection);
                 sel.muted = !sel.muted;
                 (s.sip_client.clone(), sel.muted)
             };
@@ -829,7 +915,7 @@ fn populate_audio_devices(ui: &AppWindow, audio_selection: &Arc<Mutex<AudioSelec
     }
 
     let (selected_mic, selected_spk) = {
-        let mut sel = audio_selection.lock().unwrap();
+        let mut sel = lock_unpoisoned(audio_selection);
         let mic_label = match sel.input_device.as_deref() {
             Some(n) if devs.inputs.iter().any(|d| d == n) => n.to_string(),
             _ => {

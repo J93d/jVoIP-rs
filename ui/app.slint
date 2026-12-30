@@ -1,19 +1,27 @@
-import { Button, VerticalBox, HorizontalBox, LineEdit, ScrollView, ComboBox } from "std-widgets.slint";
+import { Button, VerticalBox, HorizontalBox, LineEdit, ScrollView, ComboBox, Palette } from "std-widgets.slint";
 
-// ─── Colour palette ─────────────────────────────────────────────────────────
+// ─── Colour palette (adapts to OS dark/light theme) ─────────────────────────
 global Theme {
-    out property <color> bg:           #1a1a2e;
-    out property <color> surface:      #16213e;
-    out property <color> accent:       #0f3460;
-    out property <color> highlight:    #e94560;
-    out property <color> text-primary: #eaeaea;
-    out property <color> text-muted:   #888888;
-    out property <color> ok-green:     #4caf50;
-    out property <color> info-blue:    #4fc3f7;
-    out property <color> warn-yellow:  #ff9800;
-    out property <color> err-red:      #f44336;
-    out property <color> digit-bg:     #0f3460;
-    out property <color> digit-hover:  #e94560;
+    out property <bool>  is-dark:         Palette.color-scheme != ColorScheme.light;
+    out property <color> bg:              is-dark ? #1a1a2e : #f4f6fa;
+    out property <color> surface:         is-dark ? #16213e : #ffffff;
+    out property <color> accent:          is-dark ? #0f3460 : #d0d8e4;
+    out property <color> highlight:       #e94560;
+    out property <color> text-primary:    is-dark ? #eaeaea : #1a202c;
+    out property <color> text-muted:      is-dark ? #888888 : #5a6577;
+    out property <color> ok-green:        is-dark ? #4caf50 : #2e7d32;
+    out property <color> ok-green-hover:  is-dark ? #2e7d32 : #1b5e20;
+    out property <color> info-blue:       is-dark ? #4fc3f7 : #0277bd;
+    out property <color> warn-yellow:     is-dark ? #ff9800 : #d97706;
+    out property <color> err-red:         is-dark ? #f44336 : #c62828;
+    out property <color> err-red-hover:   is-dark ? #b71c1c : #8e0000;
+    out property <color> digit-bg:        is-dark ? #0f3460 : #e6ecf5;
+    out property <color> digit-hover:     #e94560;
+    out property <color> incoming-bg:     is-dark ? #2b2342 : #fff8e1;
+    out property <color> log-bg:          is-dark ? #0d1117 : #f8fafc;
+    out property <color> log-text:        is-dark ? #39ff14 : #1b5e20;
+    out property <color> disabled-bg:     is-dark ? #2a3040 : #cbd5e1;
+    out property <color> disabled-text:   is-dark ? #7a869c : #64748b;
 }
 
 // ─── Status indicator dot ────────────────────────────────────────────────────
@@ -49,14 +57,14 @@ component DigitButton inherits Rectangle {
         spacing: 1px;
         Text {
             text: root.digit;
-            color: root.enabled ? Theme.text-primary : Theme.text-muted;
+            color: touch.has-hover && root.enabled ? white : (root.enabled ? Theme.text-primary : Theme.text-muted);
             font-size: 18px;
             font-weight: 700;
             horizontal-alignment: center;
         }
         if root.sub-label != "" : Text {
             text: root.sub-label;
-            color: Theme.text-muted;
+            color: touch.has-hover && root.enabled ? #f0f0f0 : Theme.text-muted;
             font-size: 9px;
             horizontal-alignment: center;
         }
@@ -68,7 +76,7 @@ component LogArea inherits Rectangle {
     in property <string> log-text: "";
     min-height: 140px;
     preferred-height: 180px;
-    background: #0d1117;
+    background: Theme.log-bg;
     border-radius: 6px;
     border-width: 1px;
     border-color: Theme.accent;
@@ -87,7 +95,7 @@ component LogArea inherits Rectangle {
             padding: 8px;
             Text {
                 text: root.log-text;
-                color: #39ff14;
+                color: Theme.log-text;
                 font-size: 11px;
                 wrap: word-wrap;
             }
@@ -112,6 +120,7 @@ export component AppWindow inherits Window {
     background: Theme.bg;
 
     // ── Exposed state properties ──────────────────────────────────────────
+    in-out property <string> app-version:      "0.1.1";
     in-out property <string> router-ip:        "192.168.29.1";
     in-out property <string> otp-value:        "";
     in-out property <string> dial-number:      "";
@@ -217,11 +226,24 @@ export component AppWindow inherits Window {
 
             VerticalLayout {
                 alignment: center;
-                Text {
-                    text: "Jio Landline VoIP";
-                    color: Theme.text-primary;
-                    font-size: 18px;
-                    font-weight: 700;
+                HorizontalLayout {
+                    spacing: 3px;
+                    alignment: start;
+                    Text {
+                        text: "Jio Landline VoIP";
+                        color: Theme.text-primary;
+                        font-size: 18px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                    VerticalLayout {
+                        alignment: start;
+                        Text {
+                            text: root.app-version;
+                            color: Theme.text-muted;
+                            font-size: 11px;
+                        }
+                    }
                 }
                 Text {
                     text: "JioFiber / AirFiber Desktop Softphone";
@@ -469,7 +491,7 @@ export component AppWindow inherits Window {
 
         // ── Incoming call banner ─────────────────────────────────────────
         if root.sip-state == 4 : Rectangle {
-            background: #2b2342;
+            background: Theme.incoming-bg;
             border-radius: 10px;
             border-width: 2px;
             border-color: Theme.warn-yellow;
@@ -498,7 +520,7 @@ export component AppWindow inherits Window {
 
                     Rectangle {
                         border-radius: 8px;
-                        background: ans-touch.has-hover ? #2e7d32 : Theme.ok-green;
+                        background: ans-touch.has-hover ? Theme.ok-green-hover : Theme.ok-green;
                         horizontal-stretch: 1;
                         min-height: 44px;
                         animate background { duration: 150ms; }
@@ -518,7 +540,7 @@ export component AppWindow inherits Window {
 
                     Rectangle {
                         border-radius: 8px;
-                        background: rej-touch.has-hover ? #b71c1c : Theme.err-red;
+                        background: rej-touch.has-hover ? Theme.err-red-hover : Theme.err-red;
                         horizontal-stretch: 1;
                         min-height: 44px;
                         animate background { duration: 150ms; }
@@ -616,7 +638,7 @@ export component AppWindow inherits Window {
                     // Call button
                     Rectangle {
                         border-radius: 8px;
-                        background: call-touch.has-hover && root.sip-state == 2 && root.dial-number != "" ? #2e7d32 : Theme.ok-green;
+                        background: !(root.sip-state == 2 && root.dial-number != "") ? Theme.disabled-bg : (call-touch.has-hover ? Theme.ok-green-hover : Theme.ok-green);
                         horizontal-stretch: 1;
                         min-height: 48px;
                         animate background { duration: 150ms; }
@@ -627,7 +649,7 @@ export component AppWindow inherits Window {
                         }
                         Text {
                             text: "Call";
-                            color: root.sip-state == 2 && root.dial-number != "" ? white : #666;
+                            color: root.sip-state == 2 && root.dial-number != "" ? white : Theme.disabled-text;
                             font-size: 15px;
                             font-weight: 700;
                             horizontal-alignment: center;
@@ -638,7 +660,7 @@ export component AppWindow inherits Window {
                     // Hang up button
                     Rectangle {
                         border-radius: 8px;
-                        background: hup-touch.has-hover && root.sip-state == 3 ? #b71c1c : Theme.err-red;
+                        background: root.sip-state != 3 ? Theme.disabled-bg : (hup-touch.has-hover ? Theme.err-red-hover : Theme.err-red);
                         horizontal-stretch: 1;
                         min-height: 48px;
                         animate background { duration: 150ms; }
@@ -649,7 +671,7 @@ export component AppWindow inherits Window {
                         }
                         Text {
                             text: "Hang Up";
-                            color: root.sip-state == 3 ? white : #666;
+                            color: root.sip-state == 3 ? white : Theme.disabled-text;
                             font-size: 15px;
                             font-weight: 700;
                             horizontal-alignment: center;

@@ -219,6 +219,7 @@ export component AppWindow inherits Window {
     in-out property <string> landline-number:  "Not Provisioned";
     in-out property <string> incoming-caller:  "";
     in-out property <string> incoming-caller-name: "";
+    in-out property <bool>   incoming-caller-is-cnap: false;
     in-out property <string> log-text:         "Welcome! Start by auto-provisioning credentials.\n";
     // 0=offline, 1=registering, 2=online, 3=in-call, 4=ringing (incoming)
     in-out property <int>    sip-state:        0;
@@ -524,13 +525,17 @@ export component AppWindow inherits Window {
                         horizontal-alignment: center;
                     }
                     if root.incoming-caller-name != "" : Text {
-                        text: root.incoming-caller;
+                        text: root.incoming-caller-is-cnap
+                            ? (root.incoming-caller != "" ? "\{root.incoming-caller} · CNAP" : "CNAP")
+                            : root.incoming-caller;
                         color: Theme.text-muted;
                         font-size: 12px;
                         horizontal-alignment: center;
                     }
-                    if root.incoming-caller-name == "" && root.contacts-locked : Text {
-                        text: "Contacts locked — unlock to see caller name";
+                    if root.contacts-locked : Text {
+                        text: root.incoming-caller-name != ""
+                            ? "Contacts locked — unlock to check saved contacts"
+                            : "Contacts locked — unlock to see caller name";
                         color: Theme.text-muted;
                         font-size: 11px;
                         horizontal-alignment: center;

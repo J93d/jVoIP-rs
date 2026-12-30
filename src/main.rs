@@ -38,6 +38,8 @@ struct AppState {
     audio_selection: Arc<Mutex<AudioSelection>>,
     connect_gen: u64,
     active_call_incoming: bool,
+    /// `(number, cnap_display_name)` of the currently ringing incoming call, if any.
+    active_incoming_caller: Option<(String, Option<String>)>,
     contacts_path: Option<std::path::PathBuf>,
     contacts: Vec<contacts::Contact>,
     contacts_mode: Option<contacts::ProtectionMode>,
@@ -113,6 +115,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         audio_selection: Arc::clone(&audio_selection),
         connect_gen: 0,
         active_call_incoming: false,
+        active_incoming_caller: None,
         contacts_path,
         contacts: Vec::new(),
         contacts_mode: None,
@@ -156,51 +159,60 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             SipState::Ringing => 4,
                         };
                         if code == 0 {
-                            lock_unpoisoned(&state_evt).active_call_incoming = false;
+                            let mut s = lock_unpoisoned(&state_evt);
+                            s.active_call_incoming = false;
+                            s.active_incoming_caller = None;
                         }
                         slint::invoke_from_event_loop(move || {
                             if let Some(ui) = ui_weak3.upgrade() {
                                 ui.set_sip_state(code);
                                 if code == 0 {
-                                    ui.set_incoming_caller("".into());
-                                    ui.set_incoming_caller_name("".into());
+                                    clear_incoming_caller_ui(&ui);
                                 }
                                 ui.set_busy(false);
                             }
                         })
                         .ok();
                     }
-                    SipEvent::IncomingCall { from, call_id } => {
-                        let caller_name = {
+                    SipEvent::IncomingCall {
+                        from,
+                        display_name,
+                        call_id,
+                    } => {
+                        let (caller_name, name_source) = {
                             let mut s = lock_unpoisoned(&state_evt);
                             s.active_call_incoming = true;
-                            if s.contacts_locked {
-                                String::new()
-                            } else {
-                                contacts::find_caller(&s.contacts, &from)
-                                    .map(|c| c.name.clone())
-                                    .unwrap_or_default()
-                            }
+                            s.active_incoming_caller = Some((from.clone(), display_name.clone()));
+                            contacts::resolve_caller_name(
+                                &s.contacts,
+                                s.contacts_locked,
+                                &from,
+                                display_name.as_deref(),
+                            )
                         };
+                        let is_cnap = name_source == contacts::CallerNameSource::Cnap;
                         log::info!("[~] Incoming call {} from {}", call_id, from);
-                        let msg = format!("[~] Incoming call from: {}", from);
+                        let msg = if is_cnap {
+                            format!("[~] Incoming call from: {} (CNAP: {})", from, caller_name)
+                        } else {
+                            format!("[~] Incoming call from: {}", from)
+                        };
                         let caller = from.clone();
                         slint::invoke_from_event_loop(move || {
                             if let Some(ui) = ui_weak3.upgrade() {
                                 append_log(&ui, &msg);
-                                ui.set_incoming_caller(caller.as_str().into());
-                                ui.set_incoming_caller_name(caller_name.as_str().into());
+                                apply_incoming_caller_ui(&ui, &caller, &caller_name, is_cnap);
                                 ui.set_sip_state(4);
                             }
                         })
                         .ok();
                     }
                     SipEvent::CallConnected => {
+                        lock_unpoisoned(&state_evt).active_incoming_caller = None;
                         slint::invoke_from_event_loop(move || {
                             if let Some(ui) = ui_weak3.upgrade() {
                                 append_log(&ui, "[+] Call connected!");
-                                ui.set_incoming_caller("".into());
-                                ui.set_incoming_caller_name("".into());
+                                clear_incoming_caller_ui(&ui);
                                 ui.set_sip_state(3);
                             }
                         })
@@ -211,13 +223,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let mut s = lock_unpoisoned(&state_evt);
                             let v = s.active_call_incoming;
                             s.active_call_incoming = false;
+                            s.active_incoming_caller = None;
                             v
                         };
                         slint::invoke_from_event_loop(move || {
                             if let Some(ui) = ui_weak3.upgrade() {
                                 append_log(&ui, "[*] Call ended.");
-                                ui.set_incoming_caller("".into());
-                                ui.set_incoming_caller_name("".into());
+                                clear_incoming_caller_ui(&ui);
                                 if ui.get_sip_state() != 0 {
                                     ui.set_sip_state(2);
                                 }
@@ -563,14 +575,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut s = lock_unpoisoned(&state2);
                 s.connect_gen = s.connect_gen.wrapping_add(1);
                 s.active_call_incoming = false;
+                s.active_incoming_caller = None;
                 (s.sip_client.take(), s.connect_gen)
             };
             if let Some(client) = client_opt {
                 if let Some(ui) = ui_weak2.upgrade() {
                     ui.set_sip_state(0);
                     ui.set_busy(true);
-                    ui.set_incoming_caller("".into());
-                    ui.set_incoming_caller_name("".into());
+                    clear_incoming_caller_ui(&ui);
                     append_log(&ui, "[*] Disconnecting SIP…");
                 }
                 let ui_w = ui_weak2.clone();
@@ -591,8 +603,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else if let Some(ui) = ui_weak2.upgrade() {
                 ui.set_sip_state(0);
                 ui.set_busy(false);
-                ui.set_incoming_caller("".into());
-                ui.set_incoming_caller_name("".into());
+                clear_incoming_caller_ui(&ui);
                 append_log(&ui, "[*] SIP disconnected.");
             }
         });
@@ -651,13 +662,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut s = lock_unpoisoned(&state2);
                 let inc = s.active_call_incoming;
                 s.active_call_incoming = false;
+                s.active_incoming_caller = None;
                 (s.sip_client.clone(), inc)
             };
             if let Some(client) = client_opt {
                 if let Some(ui) = ui_weak2.upgrade() {
                     append_log(&ui, "[*] Hanging up…");
-                    ui.set_incoming_caller("".into());
-                    ui.set_incoming_caller_name("".into());
+                    clear_incoming_caller_ui(&ui);
                     ui.set_sip_state(2);
                     if !was_incoming {
                         ui.set_dial_number("".into());
@@ -668,8 +679,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let _ = client.hangup().await;
                 });
             } else if let Some(ui) = ui_weak2.upgrade() {
-                ui.set_incoming_caller("".into());
-                ui.set_incoming_caller_name("".into());
+                clear_incoming_caller_ui(&ui);
                 ui.set_sip_state(0);
             }
         });
@@ -682,6 +692,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let ui_weak2 = ui_weak.clone();
         ui.on_answer(move || {
             let client_opt = lock_unpoisoned(&state2).sip_client.clone();
+            let state_err = Arc::clone(&state2);
             let ui_w = ui_weak2.clone();
             if let Some(ui) = ui_w.upgrade() {
                 append_log(&ui, "[+] Answering incoming call…");
@@ -689,12 +700,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(client) = client_opt {
                 rt2.spawn(async move {
                     if let Err(e) = client.answer().await {
+                        lock_unpoisoned(&state_err).active_incoming_caller = None;
                         let err = format!("[-] Answer failed: {}", e);
                         log::error!("{}", err);
                         slint::invoke_from_event_loop(move || {
                             if let Some(ui) = ui_w.upgrade() {
                                 append_log(&ui, &err);
-                                ui.set_incoming_caller("".into());
+                                clear_incoming_caller_ui(&ui);
                                 ui.set_sip_state(2);
                             }
                         })
@@ -714,14 +726,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let client_opt = {
                 let mut s = lock_unpoisoned(&state2);
                 s.active_call_incoming = false;
+                s.active_incoming_caller = None;
                 s.sip_client.clone()
             };
             let ui_w = ui_weak2.clone();
             if let Some(client) = client_opt {
                 if let Some(ui) = ui_w.upgrade() {
                     append_log(&ui, "[*] Declining incoming call…");
-                    ui.set_incoming_caller("".into());
-                    ui.set_incoming_caller_name("".into());
+                    clear_incoming_caller_ui(&ui);
                     ui.set_sip_state(2);
                 }
                 rt2.spawn(async move {
@@ -737,8 +749,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 });
             } else if let Some(ui) = ui_w.upgrade() {
-                ui.set_incoming_caller("".into());
-                ui.set_incoming_caller_name("".into());
+                clear_incoming_caller_ui(&ui);
                 ui.set_sip_state(0);
             }
         });
@@ -1472,6 +1483,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 refresh_contacts_model(&ui, &st, &q);
                                 let dq = ui.get_dial_number().to_string();
                                 update_dial_suggestions(&ui, &st, &dq);
+                                refresh_active_incoming_banner(&ui, &st);
                                 append_log(
                                     &ui,
                                     &format!("[CONTACTS] Unlocked ({} contacts).", count),
@@ -1529,6 +1541,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ui.set_contacts_total(0);
                 ui.set_contacts_list(ModelRc::new(VecModel::from(Vec::new())));
                 ui.set_dial_suggestions(ModelRc::new(VecModel::from(Vec::new())));
+                refresh_active_incoming_banner(&ui, &state2);
                 append_log(&ui, "[CONTACTS] Locked and cleared from memory.");
             }
         });
@@ -1571,6 +1584,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ui.set_contacts_total(0);
                 ui.set_contacts_list(ModelRc::new(VecModel::from(Vec::new())));
                 ui.set_dial_suggestions(ModelRc::new(VecModel::from(Vec::new())));
+                refresh_active_incoming_banner(&ui, &state2);
                 append_log(&ui, "[CONTACTS] Deleted encrypted contacts store.");
             }
         });
@@ -1871,6 +1885,7 @@ fn spawn_sip_connect(
                     old_client.stop_silent();
                 }
                 s.active_call_incoming = false;
+                s.active_incoming_caller = None;
                 (s.connect_gen, Arc::clone(&s.audio_selection))
             };
             if let Some(ui) = ui_w.upgrade() {
@@ -1911,7 +1926,41 @@ fn spawn_sip_connect(
     }
 }
 
-// ─── Helpers: encrypted contacts UI binding ─────────────────────────────────
+// ─── Helpers: incoming caller & encrypted contacts UI binding ─────────────
+
+fn apply_incoming_caller_ui(ui: &AppWindow, number: &str, name: &str, is_cnap: bool) {
+    ui.set_incoming_caller(number.into());
+    ui.set_incoming_caller_name(name.into());
+    ui.set_incoming_caller_is_cnap(is_cnap);
+}
+
+fn clear_incoming_caller_ui(ui: &AppWindow) {
+    ui.set_incoming_caller("".into());
+    ui.set_incoming_caller_name("".into());
+    ui.set_incoming_caller_is_cnap(false);
+}
+
+fn refresh_active_incoming_banner(ui: &AppWindow, state: &Arc<Mutex<AppState>>) {
+    let resolved = {
+        let s = lock_unpoisoned(state);
+        s.active_incoming_caller.as_ref().map(|(number, cnap)| {
+            let (name, source) = contacts::resolve_caller_name(
+                &s.contacts,
+                s.contacts_locked,
+                number,
+                cnap.as_deref(),
+            );
+            (
+                number.clone(),
+                name,
+                source == contacts::CallerNameSource::Cnap,
+            )
+        })
+    };
+    if let Some((number, name, is_cnap)) = resolved {
+        apply_incoming_caller_ui(ui, &number, &name, is_cnap);
+    }
+}
 
 fn current_contacts_view_mode(s: &AppState) -> i32 {
     if s.contacts_locked {

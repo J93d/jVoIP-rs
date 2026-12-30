@@ -770,6 +770,38 @@ pub fn find_caller<'a>(contacts: &'a [Contact], incoming: &str) -> Option<&'a Co
     })
 }
 
+/// Source of the display name shown for an incoming call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallerNameSource {
+    /// Matched a saved contact (highest priority).
+    Contact,
+    /// Network-provided CNAP / SIP display name (used when no contact matches).
+    Cnap,
+    /// No display name available; display the caller number only.
+    None,
+}
+
+/// Resolve an incoming caller's display name with saved contacts taking priority over CNAP.
+pub fn resolve_caller_name(
+    contacts: &[Contact],
+    contacts_locked: bool,
+    number: &str,
+    cnap_name: Option<&str>,
+) -> (String, CallerNameSource) {
+    if !contacts_locked {
+        if let Some(contact) = find_caller(contacts, number) {
+            let saved = contact.name.trim();
+            if !saved.is_empty() {
+                return (saved.to_string(), CallerNameSource::Contact);
+            }
+        }
+    }
+    if let Some(cnap) = cnap_name.map(str::trim).filter(|s| !s.is_empty()) {
+        return (cnap.to_string(), CallerNameSource::Cnap);
+    }
+    (String::new(), CallerNameSource::None)
+}
+
 /// Filter contacts by case-insensitive name substring or digit substring.
 pub fn filter_contacts<'a>(contacts: &'a [Contact], query: &str, limit: usize) -> Vec<&'a Contact> {
     let q = query.trim().to_ascii_lowercase();
@@ -1027,6 +1059,42 @@ mod tests {
         );
         assert_eq!(find_caller(&list, "9820155432").unwrap().name, "Priya Nair");
         assert!(find_caller(&list, "9999999999").is_none());
+    }
+
+    #[test]
+    fn test_resolve_caller_name_prioritizes_contacts_over_cnap() {
+        let list = sample_contacts();
+
+        // Saved contact overrides CNAP when unlocked.
+        assert_eq!(
+            resolve_caller_name(&list, false, "+919820155432", Some("NETWORK NAME")),
+            ("Priya Nair".to_string(), CallerNameSource::Contact)
+        );
+        // Saved contact without CNAP.
+        assert_eq!(
+            resolve_caller_name(&list, false, "09820011223", None),
+            ("Aarav Sharma".to_string(), CallerNameSource::Contact)
+        );
+        // Unknown caller falls back to CNAP.
+        assert_eq!(
+            resolve_caller_name(&list, false, "+919999999999", Some("RAJESH KUMAR")),
+            ("RAJESH KUMAR".to_string(), CallerNameSource::Cnap)
+        );
+        // Locked contacts cannot match saved entries, so CNAP is shown as fallback.
+        assert_eq!(
+            resolve_caller_name(&list, true, "+919820155432", Some("PRIYA CNAP")),
+            ("PRIYA CNAP".to_string(), CallerNameSource::Cnap)
+        );
+        // Locked contacts with no CNAP yield no name.
+        assert_eq!(
+            resolve_caller_name(&list, true, "+919820155432", None),
+            (String::new(), CallerNameSource::None)
+        );
+        // Blank/missing CNAP for unknown caller yields no name.
+        assert_eq!(
+            resolve_caller_name(&list, false, "+919999999999", Some("   ")),
+            (String::new(), CallerNameSource::None)
+        );
     }
 
     #[test]

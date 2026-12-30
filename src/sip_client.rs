@@ -8,7 +8,7 @@
 //! bidirectional RTP + system audio (`cpal`) via `RtpSession`.
 
 use anyhow::{Context, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, WriteHalf};
@@ -58,7 +58,11 @@ pub enum SipState {
 pub enum SipEvent {
     StateChanged(SipState),
     Log(String),
-    IncomingCall { from: String, call_id: String },
+    IncomingCall {
+        from: String,
+        display_name: Option<String>,
+        call_id: String,
+    },
     CallConnected,
     CallEnded,
     Error(String),
@@ -296,12 +300,22 @@ fn ensure_to_tag(to_hdr: &str, tag: &str) -> String {
     }
 }
 
+const MAX_CNAP_NAME_CHARS: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CallerIdentity {
+    /// Calling number / URI user (used for contact matching and fallback display).
+    number: String,
+    /// Network-provided CNAP / SIP display name, if present and not withheld or placeholder.
+    display_name: Option<String>,
+}
+
 fn extract_user_from_uri(uri: &str) -> Option<String> {
     let trimmed = uri.trim();
-    let rest = trimmed
-        .strip_prefix("sip:")
-        .or_else(|| trimmed.strip_prefix("sips:"))
-        .or_else(|| trimmed.strip_prefix("tel:"))?;
+    let (scheme, rest) = trimmed.split_once(':')?;
+    if !matches!(scheme.to_ascii_lowercase().as_str(), "sip" | "sips" | "tel") {
+        return None;
+    }
     let user_part = rest.split('@').next()?.split(';').next()?.trim();
     if user_part.is_empty() {
         None
@@ -310,32 +324,283 @@ fn extract_user_from_uri(uri: &str) -> Option<String> {
     }
 }
 
-/// Extract a clean caller ID string for UI display.
-/// Prefers `P-Asserted-Identity` (e.g. `<tel:+919000012345>`), then `From:` display name / user.
-fn extract_caller_id(msg: &SipMessage) -> String {
-    for pai in get_all_headers(msg, "p-asserted-identity") {
-        let uri = extract_uri_from_header(&pai);
-        if let Some(user) = extract_user_from_uri(&uri) {
-            return user;
+fn split_sip_addr_specs(hdr_val: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut angle_depth = 0usize;
+
+    for (idx, ch) in hdr_val.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_quotes = true,
+            '<' => angle_depth += 1,
+            '>' => angle_depth = angle_depth.saturating_sub(1),
+            ',' if angle_depth == 0 => {
+                let piece = hdr_val[start..idx].trim();
+                if !piece.is_empty() {
+                    parts.push(piece);
+                }
+                start = idx + 1;
+            }
+            _ => {}
         }
     }
-    if let Some(from_hdr) = msg.headers.get("from") {
-        if let Some(lt) = from_hdr.find('<') {
-            let display = from_hdr[..lt].trim().trim_matches('"').trim();
-            if !display.is_empty() {
-                return display.to_string();
+    let tail = hdr_val[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn extract_sip_param(hdr_val: &str, name: &str) -> Option<String> {
+    let params = if let Some(gt) = hdr_val.rfind('>') {
+        &hdr_val[gt + 1..]
+    } else {
+        hdr_val
+    };
+    for part in params.split(';') {
+        if let Some((k, v)) = part.split_once('=') {
+            if k.trim().eq_ignore_ascii_case(name) {
+                return Some(v.trim().trim_matches('"').to_ascii_lowercase());
             }
         }
-        let uri = extract_uri_from_header(from_hdr);
-        if let Some(user) = extract_user_from_uri(&uri) {
-            return user;
-        }
-        let trimmed = from_hdr.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
+    }
+    None
+}
+
+fn parse_privacy_tokens(msg: &SipMessage) -> HashSet<String> {
+    let mut tokens = HashSet::new();
+    for raw in get_all_headers(msg, "privacy") {
+        for part in raw.split([';', ',']) {
+            let token = part.trim().to_ascii_lowercase();
+            if !token.is_empty() {
+                tokens.insert(token);
+            }
         }
     }
-    "Unknown".to_string()
+    tokens
+}
+
+fn is_anonymous_identity(s: &str) -> bool {
+    matches!(
+        s.to_ascii_lowercase().as_str(),
+        "anonymous"
+            | "unknown"
+            | "unavailable"
+            | "restricted"
+            | "private"
+            | "private number"
+            | "withheld"
+            | "blocked"
+            | "hidden"
+            | "no caller id"
+            | "no name"
+            | "none"
+            | "null"
+            | "n/a"
+    )
+}
+
+fn is_phone_number_like(s: &str) -> bool {
+    let mut has_digit = false;
+    for ch in s.chars() {
+        if ch.is_ascii_digit() {
+            has_digit = true;
+        } else if !ch.is_whitespace() && !matches!(ch, '+' | '-' | '(' | ')' | '.' | '/') {
+            return false;
+        }
+    }
+    has_digit
+}
+
+fn is_invisible_or_bidi(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202F}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+    )
+}
+
+fn sanitize_cnap_name(raw: &str) -> Option<String> {
+    let mut buf = String::with_capacity(raw.len().min(MAX_CNAP_NAME_CHARS * 4));
+    let mut prev_space = true;
+    let mut count = 0usize;
+
+    for ch in raw.chars() {
+        if is_invisible_or_bidi(ch) {
+            continue;
+        }
+        if ch.is_ascii_control() || ch.is_whitespace() {
+            if !prev_space && count < MAX_CNAP_NAME_CHARS {
+                buf.push(' ');
+                count += 1;
+                prev_space = true;
+            }
+            continue;
+        }
+        if count >= MAX_CNAP_NAME_CHARS {
+            break;
+        }
+        buf.push(ch);
+        count += 1;
+        prev_space = false;
+    }
+
+    let cleaned = buf.trim().to_string();
+    if cleaned.is_empty()
+        || !cleaned.chars().any(|c| c.is_alphanumeric())
+        || is_anonymous_identity(&cleaned)
+        || is_phone_number_like(&cleaned)
+    {
+        return None;
+    }
+    Some(cleaned)
+}
+
+fn extract_display_name_from_header(hdr_val: &str) -> Option<String> {
+    let lt = hdr_val.find('<')?;
+    let before = hdr_val[..lt].trim();
+    if before.is_empty() {
+        return None;
+    }
+    let unquoted = if let Some(rest) = before.strip_prefix('"') {
+        let mut out = String::with_capacity(rest.len());
+        let mut escaped = false;
+        for ch in rest.chars() {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                break;
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    } else {
+        before.to_string()
+    };
+    sanitize_cnap_name(&unquoted)
+}
+
+/// Extract caller number and CNAP display name separately for contact lookup and UI display.
+///
+/// Precedence:
+/// - `P-Asserted-Identity` (skipped if `Privacy: id` is present)
+/// - `Remote-Party-ID` (`party=calling` or omitted, respecting `privacy=`)
+/// - `From` (display name skipped if `Privacy: user` or `Privacy: name` is present)
+fn extract_caller_identity(msg: &SipMessage) -> CallerIdentity {
+    let privacy = parse_privacy_tokens(msg);
+    let hide_pai = privacy.contains("id");
+    let hide_from_name = privacy.contains("user") || privacy.contains("name");
+    let hide_all_names = privacy.contains("name");
+
+    let mut number: Option<String> = None;
+    let mut display_name: Option<String> = None;
+    let mut saw_anonymous = false;
+
+    if !hide_pai {
+        for pai in get_all_headers(msg, "p-asserted-identity") {
+            for spec in split_sip_addr_specs(&pai) {
+                if display_name.is_none() && !hide_all_names {
+                    display_name = extract_display_name_from_header(spec);
+                }
+                if number.is_none() {
+                    if let Some(user) = extract_user_from_uri(&extract_uri_from_header(spec)) {
+                        if is_anonymous_identity(&user) {
+                            saw_anonymous = true;
+                        } else {
+                            number = Some(user);
+                        }
+                    }
+                }
+            }
+        }
+
+        if number.is_none() || (display_name.is_none() && !hide_all_names) {
+            for rpid in get_all_headers(msg, "remote-party-id") {
+                for spec in split_sip_addr_specs(&rpid) {
+                    if let Some(party) = extract_sip_param(spec, "party") {
+                        if party != "calling" {
+                            continue;
+                        }
+                    }
+                    let rpid_privacy = extract_sip_param(spec, "privacy").unwrap_or_default();
+                    let rpid_tokens: Vec<&str> = rpid_privacy.split(',').map(str::trim).collect();
+                    let rpid_hide_full =
+                        rpid_tokens.iter().any(|t| matches!(*t, "full" | "yes"));
+                    let rpid_hide_uri = rpid_hide_full || rpid_tokens.contains(&"uri");
+                    let rpid_hide_name = rpid_hide_full || rpid_tokens.contains(&"name");
+
+                    if rpid_hide_uri || rpid_hide_name {
+                        saw_anonymous = true;
+                    }
+                    if display_name.is_none() && !hide_all_names && !rpid_hide_name {
+                        display_name = extract_display_name_from_header(spec);
+                    }
+                    if number.is_none() && !rpid_hide_uri {
+                        if let Some(user) = extract_user_from_uri(&extract_uri_from_header(spec)) {
+                            if is_anonymous_identity(&user) {
+                                saw_anonymous = true;
+                            } else {
+                                number = Some(user);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(from_hdr) = msg.headers.get("from") {
+        if display_name.is_none() && !hide_from_name {
+            display_name = extract_display_name_from_header(from_hdr);
+        }
+        if number.is_none() {
+            if let Some(user) = extract_user_from_uri(&extract_uri_from_header(from_hdr)) {
+                if is_anonymous_identity(&user) {
+                    saw_anonymous = true;
+                } else {
+                    number = Some(user);
+                }
+            } else if !saw_anonymous {
+                let trimmed = from_hdr.trim();
+                if !trimmed.is_empty() && !trimmed.contains('<') {
+                    number = Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+
+    let final_number = number.unwrap_or_else(|| {
+        if saw_anonymous {
+            "Anonymous".to_string()
+        } else {
+            "Unknown".to_string()
+        }
+    });
+
+    CallerIdentity {
+        number: final_number,
+        display_name,
+    }
 }
 
 fn format_session_expires_answer(raw: &str) -> String {
@@ -2623,6 +2888,7 @@ async fn handle_sip_message(
                     Busy,
                     NewIncoming {
                         caller: String,
+                        display_name: Option<String>,
                         ringing: String,
                     },
                 }
@@ -2690,7 +2956,9 @@ async fn handle_sip_message(
                             let record_routes = extract_record_routes_ordered(&msg, false);
                             let via_lines = get_all_headers(&msg, "via");
                             let branch = via_lines.first().and_then(|v| extract_branch(v));
-                            let caller = extract_caller_id(&msg);
+                            let identity = extract_caller_identity(&msg);
+                            let caller = identity.number.clone();
+                            let display_name = identity.display_name.clone();
                             let require_hdr = msg
                                 .headers
                                 .get("require")
@@ -2713,7 +2981,9 @@ async fn handle_sip_message(
                             let call = CallInfo {
                                 direction: CallDirection::Incoming,
                                 call_id: call_id_hdr.clone(),
-                                remote_display: caller.clone(),
+                                remote_display: display_name
+                                    .clone()
+                                    .unwrap_or_else(|| caller.clone()),
                                 req_uri: remote_uri.clone(),
                                 local_uri,
                                 remote_uri,
@@ -2752,7 +3022,11 @@ async fn handle_sip_message(
                             let contact = format_invite_contact(cfg, local_ip, local_sip_port);
                             let ringing = build_incoming_180(&call, &contact);
                             *guard = Some(call);
-                            InviteAction::NewIncoming { caller, ringing }
+                            InviteAction::NewIncoming {
+                                caller,
+                                display_name,
+                                ringing,
+                            }
                         }
                     }
                 };
@@ -2797,13 +3071,17 @@ async fn handle_sip_message(
                     InviteAction::Busy => {
                         log(&format!(
                             "[*] Incoming INVITE from {} while busy — replying 486 Busy Here",
-                            extract_caller_id(&msg)
+                            extract_caller_identity(&msg).number
                         ));
                         let busy_tag = Uuid::new_v4().simple().to_string()[..8].to_string();
                         let resp = build_response_status(&msg, 486, "Busy Here", Some(&busy_tag));
                         let _ = send_sip(writer, &resp).await;
                     }
-                    InviteAction::NewIncoming { caller, ringing } => {
+                    InviteAction::NewIncoming {
+                        caller,
+                        display_name,
+                        ringing,
+                    } => {
                         if !msg.body.trim().is_empty() {
                             let (sdp_ip, sdp_port) = parse_sdp(&msg.body);
                             log(&format!(
@@ -2818,10 +3096,18 @@ async fn handle_sip_message(
                         if let Err(e) = send_sip(writer, &ringing).await {
                             log(&format!("[-] Failed to send 180 Ringing: {}", e));
                         }
-                        log(&format!("[~] Incoming call from {} ({})", caller, from_hdr));
+                        if let Some(ref cnap) = display_name {
+                            log(&format!(
+                                "[~] Incoming call from {} (CNAP: {}) ({})",
+                                caller, cnap, from_hdr
+                            ));
+                        } else {
+                            log(&format!("[~] Incoming call from {} ({})", caller, from_hdr));
+                        }
                         emit(SipEvent::StateChanged(SipState::Ringing));
                         emit(SipEvent::IncomingCall {
                             from: caller,
+                            display_name,
                             call_id: call_id_hdr,
                         });
                     }
@@ -3347,28 +3633,133 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_caller_id_and_to_tag() {
-        let raw_pai = "INVITE sip:+912200001111@192.168.29.248:60560 SIP/2.0\r\n\
-                       From: \"Caller\" <sip:09000012345@mu.wln.ims.jio.com>;tag=abc\r\n\
-                       P-Asserted-Identity: <tel:+919000012345>\r\n\
-                       P-Asserted-Identity: <sip:+919000012345@ims.mnc874.mcc405.3gppnetwork.org>\r\n\
-                       Content-Length: 0\r\n\r\n";
+    fn test_extract_caller_identity_cnap_and_to_tag() {
+        // Dual PAI headers: number in tel: URI, CNAP name in sip: URI; PAI wins over From.
+        let raw_pai_cnap = "INVITE sip:+912200001111@192.168.29.248:60560 SIP/2.0\r\n\
+                            From: \"Fallback\" <sip:09000012345@mu.wln.ims.jio.com>;tag=abc\r\n\
+                            P-Asserted-Identity: <tel:+919000012345>\r\n\
+                            P-Asserted-Identity: \"RAJESH KUMAR\" <sip:+919000012345@ims.mnc874.mcc405.3gppnetwork.org>\r\n\
+                            Content-Length: 0\r\n\r\n";
         assert_eq!(
-            extract_caller_id(&parse_sip_message(raw_pai)),
-            "+919000012345"
+            extract_caller_identity(&parse_sip_message(raw_pai_cnap)),
+            CallerIdentity {
+                number: "+919000012345".to_string(),
+                display_name: Some("RAJESH KUMAR".to_string()),
+            }
         );
 
-        let raw_display = "INVITE sip:+912200001111@192.168.29.248:60560 SIP/2.0\r\n\
-                           From: \"Mom\" <sip:09000012345@mu.wln.ims.jio.com>;tag=abc\r\n\
-                           Content-Length: 0\r\n\r\n";
-        assert_eq!(extract_caller_id(&parse_sip_message(raw_display)), "Mom");
+        // PAI has number only; CNAP display name falls back to From.
+        let raw_pai_from_name = "INVITE sip:+912200001111@192.168.29.248:60560 SIP/2.0\r\n\
+                                 From: \"Mom\" <sip:09000012345@mu.wln.ims.jio.com>;tag=abc\r\n\
+                                 P-Asserted-Identity: <tel:+919000012345>\r\n\
+                                 Content-Length: 0\r\n\r\n";
+        assert_eq!(
+            extract_caller_identity(&parse_sip_message(raw_pai_from_name)),
+            CallerIdentity {
+                number: "+919000012345".to_string(),
+                display_name: Some("Mom".to_string()),
+            }
+        );
 
-        let raw_uri = "INVITE sip:+912200001111@192.168.29.248:60560 SIP/2.0\r\n\
-                       From: <sip:09000012345@mu.wln.ims.jio.com>;tag=abc\r\n\
+        // From-only with display name keeps number separate so contacts can match.
+        let raw_display = "INVITE sip:+912200001111@192.168.29.248:60560 SIP/2.0\r\n\
+                           From: \"Doe, John \\\"J\\\"\" <sip:09000012345@mu.wln.ims.jio.com>;tag=abc\r\n\
+                           Content-Length: 0\r\n\r\n";
+        assert_eq!(
+            extract_caller_identity(&parse_sip_message(raw_display)),
+            CallerIdentity {
+                number: "09000012345".to_string(),
+                display_name: Some("Doe, John \"J\"".to_string()),
+            }
+        );
+
+        // Comma-separated PAI addr-specs with a quoted comma inside display name.
+        let raw_comma_pai = "INVITE sip:+912200001111@192.168.29.248:60560 SIP/2.0\r\n\
+                             P-Asserted-Identity: <tel:+919000012345>, \"Nair, Priya\" <sip:+919000012345@ims.jio.com>\r\n\
+                             Content-Length: 0\r\n\r\n";
+        assert_eq!(
+            extract_caller_identity(&parse_sip_message(raw_comma_pai)),
+            CallerIdentity {
+                number: "+919000012345".to_string(),
+                display_name: Some("Nair, Priya".to_string()),
+            }
+        );
+
+        // Phone-number-only display name is not treated as CNAP.
+        let raw_num_display = "INVITE sip:+912200001111@192.168.29.248:60560 SIP/2.0\r\n\
+                               From: \"+91 90000-12345\" <sip:09000012345@mu.wln.ims.jio.com>;tag=abc\r\n\
+                               Content-Length: 0\r\n\r\n";
+        assert_eq!(
+            extract_caller_identity(&parse_sip_message(raw_num_display)),
+            CallerIdentity {
+                number: "09000012345".to_string(),
+                display_name: None,
+            }
+        );
+
+        // Remote-Party-ID supports party=calling and ignores party=called.
+        let raw_rpid = "INVITE sip:+912200001111@192.168.29.248:60560 SIP/2.0\r\n\
+                        Remote-Party-ID: \"My Landline\" <sip:+912200001111@ims.jio.com>;party=called\r\n\
+                        Remote-Party-ID: \"HDFC BANK\" <sip:+919000012345@ims.jio.com>;party=calling;privacy=off\r\n\
+                        From: <sip:09000012345@mu.wln.ims.jio.com>;tag=abc\r\n\
+                        Content-Length: 0\r\n\r\n";
+        assert_eq!(
+            extract_caller_identity(&parse_sip_message(raw_rpid)),
+            CallerIdentity {
+                number: "+919000012345".to_string(),
+                display_name: Some("HDFC BANK".to_string()),
+            }
+        );
+
+        // Privacy: id suppresses PAI/RPID; anonymous From yields Anonymous with no CNAP.
+        let raw_priv = "INVITE sip:+912200001111@192.168.29.248:60560 SIP/2.0\r\n\
+                        Privacy: id\r\n\
+                        P-Asserted-Identity: \"SECRET\" <sip:+919000012345@ims.jio.com>\r\n\
+                        From: \"Anonymous\" <sip:anonymous@anonymous.invalid>;tag=abc\r\n\
+                        Content-Length: 0\r\n\r\n";
+        assert_eq!(
+            extract_caller_identity(&parse_sip_message(raw_priv)),
+            CallerIdentity {
+                number: "Anonymous".to_string(),
+                display_name: None,
+            }
+        );
+
+        // Privacy: user hides From display name but preserves network-asserted PAI CNAP.
+        let raw_priv_user = "INVITE sip:+912200001111@192.168.29.248:60560 SIP/2.0\r\n\
+                             Privacy: user\r\n\
+                             From: \"Hidden\" <sip:09000012345@mu.wln.ims.jio.com>;tag=abc\r\n\
+                             Content-Length: 0\r\n\r\n";
+        assert_eq!(
+            extract_caller_identity(&parse_sip_message(raw_priv_user)),
+            CallerIdentity {
+                number: "09000012345".to_string(),
+                display_name: None,
+            }
+        );
+
+        // Control chars and bidi override characters are stripped from CNAP display names.
+        let raw_san = "INVITE sip:+912200001111@192.168.29.248:60560 SIP/2.0\r\n\
+                       From: \"Airtel\t\u{202E}  Support\u{200B}\" <sip:09000012345@mu.wln.ims.jio.com>;tag=abc\r\n\
                        Content-Length: 0\r\n\r\n";
         assert_eq!(
-            extract_caller_id(&parse_sip_message(raw_uri)),
-            "09000012345"
+            extract_caller_identity(&parse_sip_message(raw_san)),
+            CallerIdentity {
+                number: "09000012345".to_string(),
+                display_name: Some("Airtel Support".to_string()),
+            }
+        );
+
+        // Plain URI with no display name.
+        let raw_uri = "INVITE sip:+912200001111@192.168.29.248:60560 SIP/2.0\r\n\
+                       From: <SIP:09000012345@mu.wln.ims.jio.com>;tag=abc\r\n\
+                       Content-Length: 0\r\n\r\n";
+        assert_eq!(
+            extract_caller_identity(&parse_sip_message(raw_uri)),
+            CallerIdentity {
+                number: "09000012345".to_string(),
+                display_name: None,
+            }
         );
 
         assert_eq!(

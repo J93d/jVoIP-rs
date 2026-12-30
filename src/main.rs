@@ -21,7 +21,7 @@ use provisioner::{
     check_router_status, provision_zero_otp, trigger_otp, verify_otp, OtpSession, OtpTriggerResult,
 };
 use rtp_audio::{list_audio_devices, AudioSelection, DEFAULT_DEVICE_LABEL};
-use sip_client::{SipClient, SipEvent, SipState};
+use sip_client::{CallLegSnapshot, LegStatus, SipClient, SipEvent, SipState};
 
 slint::include_modules!();
 
@@ -40,6 +40,7 @@ struct AppState {
     active_call_incoming: bool,
     /// `(number, cnap_display_name)` of the currently ringing incoming call, if any.
     active_incoming_caller: Option<(String, Option<String>)>,
+    last_call_snapshots: Vec<CallLegSnapshot>,
     contacts_path: Option<std::path::PathBuf>,
     contacts: Vec<contacts::Contact>,
     contacts_mode: Option<contacts::ProtectionMode>,
@@ -116,6 +117,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         connect_gen: 0,
         active_call_incoming: false,
         active_incoming_caller: None,
+        last_call_snapshots: Vec::new(),
         contacts_path,
         contacts: Vec::new(),
         contacts_mode: None,
@@ -162,14 +164,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let mut s = lock_unpoisoned(&state_evt);
                             s.active_call_incoming = false;
                             s.active_incoming_caller = None;
+                            s.last_call_snapshots.clear();
                         }
+                        let state_ui = Arc::clone(&state_evt);
                         slint::invoke_from_event_loop(move || {
                             if let Some(ui) = ui_weak3.upgrade() {
                                 ui.set_sip_state(code);
                                 if code == 0 {
                                     clear_incoming_caller_ui(&ui);
+                                    refresh_active_calls_ui(&ui, &state_ui);
                                 }
                                 ui.set_busy(false);
+                            }
+                        })
+                        .ok();
+                    }
+                    SipEvent::CallsUpdated(legs) => {
+                        {
+                            let mut s = lock_unpoisoned(&state_evt);
+                            s.last_call_snapshots = legs;
+                            let only_ringing = if s.last_call_snapshots.len() == 1 {
+                                s.last_call_snapshots
+                                    .iter()
+                                    .find(|l| l.status == LegStatus::IncomingRinging)
+                                    .map(|r| (r.remote_number.clone(), r.remote_cnap.clone()))
+                            } else {
+                                None
+                            };
+                            if let Some(caller) = only_ringing {
+                                s.active_call_incoming = true;
+                                s.active_incoming_caller = Some(caller);
+                            } else {
+                                s.active_incoming_caller = None;
+                            }
+                        }
+                        let state_ui = Arc::clone(&state_evt);
+                        slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = ui_weak3.upgrade() {
+                                refresh_active_calls_ui(&ui, &state_ui);
                             }
                         })
                         .ok();
@@ -179,30 +211,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         display_name,
                         call_id,
                     } => {
-                        let (caller_name, name_source) = {
+                        let (caller_name, name_source, is_call_waiting) = {
                             let mut s = lock_unpoisoned(&state_evt);
-                            s.active_call_incoming = true;
-                            s.active_incoming_caller = Some((from.clone(), display_name.clone()));
-                            contacts::resolve_caller_name(
+                            let waiting = s.last_call_snapshots.len() > 1;
+                            if !waiting {
+                                s.active_call_incoming = true;
+                                s.active_incoming_caller =
+                                    Some((from.clone(), display_name.clone()));
+                            }
+                            let (name, src) = contacts::resolve_caller_name(
                                 &s.contacts,
                                 s.contacts_locked,
                                 &from,
                                 display_name.as_deref(),
-                            )
+                            );
+                            (name, src, waiting)
                         };
                         let is_cnap = name_source == contacts::CallerNameSource::Cnap;
-                        log::info!("[~] Incoming call {} from {}", call_id, from);
-                        let msg = if is_cnap {
-                            format!("[~] Incoming call from: {} (CNAP: {})", from, caller_name)
+                        let label = if is_call_waiting {
+                            "Call waiting"
                         } else {
-                            format!("[~] Incoming call from: {}", from)
+                            "Incoming call"
+                        };
+                        log::info!("[~] {} {} from {}", label, call_id, from);
+                        let msg = if is_cnap {
+                            format!("[~] {} from: {} (CNAP: {})", label, from, caller_name)
+                        } else {
+                            format!("[~] {} from: {}", label, from)
                         };
                         let caller = from.clone();
+                        let state_ui = Arc::clone(&state_evt);
                         slint::invoke_from_event_loop(move || {
                             if let Some(ui) = ui_weak3.upgrade() {
                                 append_log(&ui, &msg);
-                                apply_incoming_caller_ui(&ui, &caller, &caller_name, is_cnap);
-                                ui.set_sip_state(4);
+                                if is_call_waiting {
+                                    refresh_active_calls_ui(&ui, &state_ui);
+                                } else {
+                                    apply_incoming_caller_ui(&ui, &caller, &caller_name, is_cnap);
+                                    ui.set_sip_state(4);
+                                }
                             }
                         })
                         .ok();
@@ -213,6 +260,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             if let Some(ui) = ui_weak3.upgrade() {
                                 append_log(&ui, "[+] Call connected!");
                                 clear_incoming_caller_ui(&ui);
+                                ui.set_adding_call(false);
                                 ui.set_sip_state(3);
                             }
                         })
@@ -224,12 +272,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let v = s.active_call_incoming;
                             s.active_call_incoming = false;
                             s.active_incoming_caller = None;
+                            s.last_call_snapshots.clear();
                             v
                         };
+                        let state_ui = Arc::clone(&state_evt);
                         slint::invoke_from_event_loop(move || {
                             if let Some(ui) = ui_weak3.upgrade() {
                                 append_log(&ui, "[*] Call ended.");
                                 clear_incoming_caller_ui(&ui);
+                                ui.set_adding_call(false);
+                                refresh_active_calls_ui(&ui, &state_ui);
                                 if ui.get_sip_state() != 0 {
                                     ui.set_sip_state(2);
                                 }
@@ -576,13 +628,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 s.connect_gen = s.connect_gen.wrapping_add(1);
                 s.active_call_incoming = false;
                 s.active_incoming_caller = None;
+                s.last_call_snapshots.clear();
                 (s.sip_client.take(), s.connect_gen)
             };
             if let Some(client) = client_opt {
                 if let Some(ui) = ui_weak2.upgrade() {
                     ui.set_sip_state(0);
                     ui.set_busy(true);
+                    ui.set_adding_call(false);
                     clear_incoming_caller_ui(&ui);
+                    refresh_active_calls_ui(&ui, &state2);
                     append_log(&ui, "[*] Disconnecting SIP…");
                 }
                 let ui_w = ui_weak2.clone();
@@ -634,16 +689,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             if let Some(ui) = ui_w.upgrade() {
                 append_log(&ui, &format!("[>] Dialling {}…", number));
+                ui.set_adding_call(false);
+                ui.set_dial_number("".into());
+                ui.set_dial_suggestions(ModelRc::new(VecModel::from(Vec::new())));
                 ui.set_sip_state(3);
             }
             let ui_w2 = ui_w.clone();
+            let state_err = Arc::clone(&state2);
             rt2.spawn(async move {
                 if let Err(e) = client.call(&number).await {
                     let err = format!("[-] Call failed: {}", e);
+                    let has_legs = !lock_unpoisoned(&state_err).last_call_snapshots.is_empty();
                     slint::invoke_from_event_loop(move || {
                         if let Some(ui) = ui_w2.upgrade() {
                             append_log(&ui, &err);
-                            ui.set_sip_state(2);
+                            if !has_legs {
+                                ui.set_sip_state(2);
+                            }
                         }
                     })
                     .ok();
@@ -652,27 +714,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // ── Callback: Hangup ──────────────────────────────────────────────────
+    // ── Callback: Hangup (active / primary leg) ───────────────────────────
     {
         let rt2 = Arc::clone(&rt);
         let state2 = Arc::clone(&state);
         let ui_weak2 = ui_weak.clone();
         ui.on_hangup(move || {
-            let (client_opt, was_incoming) = {
+            let (client_opt, only_one_leg, was_incoming) = {
                 let mut s = lock_unpoisoned(&state2);
+                let single = s.last_call_snapshots.len() <= 1;
                 let inc = s.active_call_incoming;
-                s.active_call_incoming = false;
-                s.active_incoming_caller = None;
-                (s.sip_client.clone(), inc)
+                if single {
+                    s.active_call_incoming = false;
+                    s.active_incoming_caller = None;
+                }
+                (s.sip_client.clone(), single, inc)
             };
             if let Some(client) = client_opt {
                 if let Some(ui) = ui_weak2.upgrade() {
                     append_log(&ui, "[*] Hanging up…");
-                    clear_incoming_caller_ui(&ui);
-                    ui.set_sip_state(2);
-                    if !was_incoming {
-                        ui.set_dial_number("".into());
-                        ui.set_dial_suggestions(ModelRc::new(VecModel::from(Vec::new())));
+                    if only_one_leg {
+                        clear_incoming_caller_ui(&ui);
+                        ui.set_adding_call(false);
+                        ui.set_sip_state(2);
+                        if !was_incoming {
+                            ui.set_dial_number("".into());
+                            ui.set_dial_suggestions(ModelRc::new(VecModel::from(Vec::new())));
+                        }
                     }
                 }
                 rt2.spawn(async move {
@@ -681,6 +749,188 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else if let Some(ui) = ui_weak2.upgrade() {
                 clear_incoming_caller_ui(&ui);
                 ui.set_sip_state(0);
+            }
+        });
+    }
+
+    // ── Callback: Answer waiting incoming call (holds active call) ───────
+    {
+        let rt2 = Arc::clone(&rt);
+        let state2 = Arc::clone(&state);
+        let ui_weak2 = ui_weak.clone();
+        ui.on_answer_waiting(move |leg_id| {
+            let client_opt = lock_unpoisoned(&state2).sip_client.clone();
+            let ui_w = ui_weak2.clone();
+            if let Some(client) = client_opt {
+                if let Some(ui) = ui_w.upgrade() {
+                    append_log(&ui, &format!("[+] Holding current call & answering leg {}…", leg_id));
+                }
+                rt2.spawn(async move {
+                    if let Err(e) = client.answer_leg(leg_id as u64).await {
+                        let err = format!("[-] Answer waiting failed: {}", e);
+                        log::error!("{}", err);
+                        slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = ui_w.upgrade() {
+                                append_log(&ui, &err);
+                            }
+                        })
+                        .ok();
+                    }
+                });
+            }
+        });
+    }
+
+    // ── Callback: Reject waiting incoming call ───────────────────────────
+    {
+        let rt2 = Arc::clone(&rt);
+        let state2 = Arc::clone(&state);
+        let ui_weak2 = ui_weak.clone();
+        ui.on_reject_waiting(move |leg_id| {
+            let client_opt = lock_unpoisoned(&state2).sip_client.clone();
+            let ui_w = ui_weak2.clone();
+            if let Some(client) = client_opt {
+                if let Some(ui) = ui_w.upgrade() {
+                    append_log(&ui, &format!("[*] Declining waiting call leg {}…", leg_id));
+                }
+                rt2.spawn(async move {
+                    if let Err(e) = client.reject_leg(leg_id as u64).await {
+                        let err = format!("[-] Decline waiting failed: {}", e);
+                        log::error!("{}", err);
+                        slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = ui_w.upgrade() {
+                                append_log(&ui, &err);
+                            }
+                        })
+                        .ok();
+                    }
+                });
+            }
+        });
+    }
+
+    // ── Callback: Hang up specific leg ───────────────────────────────────
+    {
+        let rt2 = Arc::clone(&rt);
+        let state2 = Arc::clone(&state);
+        let ui_weak2 = ui_weak.clone();
+        ui.on_hangup_leg(move |leg_id| {
+            let client_opt = lock_unpoisoned(&state2).sip_client.clone();
+            let ui_w = ui_weak2.clone();
+            if let Some(client) = client_opt {
+                if let Some(ui) = ui_w.upgrade() {
+                    append_log(&ui, &format!("[*] Dropping call leg {}…", leg_id));
+                }
+                rt2.spawn(async move {
+                    if let Err(e) = client.hangup_leg(leg_id as u64).await {
+                        let err = format!("[-] Drop leg {} failed: {}", leg_id, e);
+                        log::error!("{}", err);
+                        slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = ui_w.upgrade() {
+                                append_log(&ui, &err);
+                            }
+                        })
+                        .ok();
+                    }
+                });
+            }
+        });
+    }
+
+    // ── Callback: Toggle Hold / Resume on a specific leg ─────────────────
+    {
+        let rt2 = Arc::clone(&rt);
+        let state2 = Arc::clone(&state);
+        let ui_weak2 = ui_weak.clone();
+        ui.on_toggle_hold_leg(move |leg_id| {
+            let (client_opt, want_hold) = {
+                let s = lock_unpoisoned(&state2);
+                let currently_held = s
+                    .last_call_snapshots
+                    .iter()
+                    .find(|l| l.leg_id == leg_id as u64)
+                    .is_some_and(|l| l.local_hold);
+                (s.sip_client.clone(), !currently_held)
+            };
+            let ui_w = ui_weak2.clone();
+            if let Some(client) = client_opt {
+                if let Some(ui) = ui_w.upgrade() {
+                    append_log(
+                        &ui,
+                        &format!(
+                            "[*] {} leg {}…",
+                            if want_hold { "Holding" } else { "Resuming" },
+                            leg_id
+                        ),
+                    );
+                }
+                rt2.spawn(async move {
+                    if let Err(e) = client.set_leg_hold(leg_id as u64, want_hold).await {
+                        let err = format!(
+                            "[-] {} leg {} failed: {}",
+                            if want_hold { "Hold" } else { "Resume" },
+                            leg_id,
+                            e
+                        );
+                        log::error!("{}", err);
+                        slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = ui_w.upgrade() {
+                                append_log(&ui, &err);
+                            }
+                        })
+                        .ok();
+                    }
+                });
+            }
+        });
+    }
+
+    // ── Callback: Swap active & held calls ───────────────────────────────
+    {
+        let rt2 = Arc::clone(&rt);
+        let state2 = Arc::clone(&state);
+        let ui_weak2 = ui_weak.clone();
+        ui.on_swap_calls(move || {
+            let client_opt = lock_unpoisoned(&state2).sip_client.clone();
+            let ui_w = ui_weak2.clone();
+            if let Some(client) = client_opt {
+                if let Some(ui) = ui_w.upgrade() {
+                    append_log(&ui, "[*] Swapping active & held calls…");
+                }
+                rt2.spawn(async move {
+                    if let Err(e) = client.swap_calls().await {
+                        let err = format!("[-] Swap failed: {}", e);
+                        log::error!("{}", err);
+                        slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = ui_w.upgrade() {
+                                append_log(&ui, &err);
+                            }
+                        })
+                        .ok();
+                    }
+                });
+            }
+        });
+    }
+
+    // ── Callbacks: Start / Cancel Add Call mode ──────────────────────────
+    {
+        let ui_weak2 = ui_weak.clone();
+        ui.on_start_add_call(move || {
+            if let Some(ui) = ui_weak2.upgrade() {
+                ui.set_adding_call(true);
+                ui.set_dial_number("".into());
+                ui.set_dial_suggestions(ModelRc::new(VecModel::from(Vec::new())));
+            }
+        });
+    }
+    {
+        let ui_weak2 = ui_weak.clone();
+        ui.on_cancel_add_call(move || {
+            if let Some(ui) = ui_weak2.upgrade() {
+                ui.set_adding_call(false);
+                ui.set_dial_number("".into());
+                ui.set_dial_suggestions(ModelRc::new(VecModel::from(Vec::new())));
             }
         });
     }
@@ -1594,6 +1844,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let ui_weak2 = ui_weak.clone();
         ui.on_contacts_call_entry(move |phone| {
             if let Some(ui) = ui_weak2.upgrade() {
+                if ui.get_sip_state() == 3 && ui.get_can_add_call() {
+                    ui.set_adding_call(true);
+                }
                 ui.set_dial_number(phone);
                 ui.set_dial_suggestions(ModelRc::new(VecModel::from(Vec::new())));
                 ui.set_active_tab(0);
@@ -1959,6 +2212,113 @@ fn refresh_active_incoming_banner(ui: &AppWindow, state: &Arc<Mutex<AppState>>) 
     };
     if let Some((number, name, is_cnap)) = resolved {
         apply_incoming_caller_ui(ui, &number, &name, is_cnap);
+    }
+    refresh_active_calls_ui(ui, state);
+}
+
+fn refresh_active_calls_ui(ui: &AppWindow, state: &Arc<Mutex<AppState>>) {
+    let (items, waiting, can_add_call, can_swap) = {
+        let s = lock_unpoisoned(state);
+        let legs = &s.last_call_snapshots;
+        let non_ringing: Vec<&CallLegSnapshot> = legs
+            .iter()
+            .filter(|l| l.status != LegStatus::IncomingRinging)
+            .collect();
+        let waiting_leg = if !non_ringing.is_empty() {
+            legs.iter()
+                .find(|l| l.status == LegStatus::IncomingRinging)
+        } else {
+            None
+        };
+
+        let items: Vec<CallLegItem> = non_ringing
+            .iter()
+            .map(|l| {
+                let (name, source) = contacts::resolve_caller_name(
+                    &s.contacts,
+                    s.contacts_locked,
+                    &l.remote_number,
+                    l.remote_cnap.as_deref(),
+                );
+                let status_label = match l.status {
+                    LegStatus::Calling => "Calling...",
+                    LegStatus::Early => "Ringing...",
+                    LegStatus::IncomingRinging => "Ringing...",
+                    LegStatus::Connected => "Connected",
+                    LegStatus::OnHold => {
+                        if l.local_hold && l.remote_hold {
+                            "On Hold (Both)"
+                        } else if l.remote_hold {
+                            "Remote Hold"
+                        } else {
+                            "On Hold"
+                        }
+                    }
+                    LegStatus::Terminating => "Ending...",
+                };
+                CallLegItem {
+                    leg_id: l.leg_id as i32,
+                    display_name: name.as_str().into(),
+                    number: l.remote_number.as_str().into(),
+                    is_cnap: source == contacts::CallerNameSource::Cnap,
+                    status_label: status_label.into(),
+                    is_held: l.local_hold || l.remote_hold,
+                    is_connected: matches!(l.status, LegStatus::Connected | LegStatus::OnHold),
+                    is_incoming: l.is_incoming,
+                }
+            })
+            .collect();
+
+        let waiting = waiting_leg.map(|w| {
+            let (name, source) = contacts::resolve_caller_name(
+                &s.contacts,
+                s.contacts_locked,
+                &w.remote_number,
+                w.remote_cnap.as_deref(),
+            );
+            (
+                w.leg_id as i32,
+                w.remote_number.clone(),
+                name,
+                source == contacts::CallerNameSource::Cnap,
+            )
+        });
+
+        let has_ringing = legs.iter().any(|l| l.status == LegStatus::IncomingRinging);
+        let has_dialling = legs
+            .iter()
+            .any(|l| matches!(l.status, LegStatus::Calling | LegStatus::Early));
+        let can_add_call = !legs.is_empty() && legs.len() < 2 && !has_ringing && !has_dialling;
+
+        let active_confirmed = legs
+            .iter()
+            .filter(|l| matches!(l.status, LegStatus::Connected | LegStatus::OnHold) && !l.local_hold)
+            .count();
+        let held_confirmed = legs
+            .iter()
+            .filter(|l| matches!(l.status, LegStatus::Connected | LegStatus::OnHold) && l.local_hold)
+            .count();
+        let can_swap = active_confirmed == 1 && held_confirmed == 1;
+
+        (items, waiting, can_add_call, can_swap)
+    };
+
+    ui.set_active_legs(ModelRc::new(VecModel::from(items)));
+    ui.set_can_add_call(can_add_call);
+    ui.set_can_swap(can_swap);
+    if !can_add_call {
+        ui.set_adding_call(false);
+    }
+    if let Some((wid, num, name, is_cnap)) = waiting {
+        ui.set_waiting_leg_id(wid);
+        ui.set_waiting_caller(num.as_str().into());
+        ui.set_waiting_caller_name(name.as_str().into());
+        ui.set_waiting_caller_is_cnap(is_cnap);
+    } else {
+        ui.set_waiting_leg_id(-1);
+        ui.set_waiting_caller("".into());
+        ui.set_waiting_caller_name("".into());
+        ui.set_waiting_caller_is_cnap(false);
     }
 }
 

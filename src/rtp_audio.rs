@@ -555,6 +555,7 @@ enum AudioResampler {
         has_prev: bool,
         lp_in: Option<[BiquadLowPass; 2]>,
         lp_out: Option<[BiquadLowPass; 2]>,
+        scratch: Vec<f32>,
     },
 }
 
@@ -592,6 +593,7 @@ impl AudioResampler {
             has_prev: false,
             lp_in,
             lp_out,
+            scratch: Vec::with_capacity(4096),
         }
     }
 
@@ -622,18 +624,19 @@ impl AudioResampler {
                 has_prev,
                 lp_in,
                 lp_out,
+                scratch,
             } => {
                 let estimated = ((input.len() as f64) / *step).ceil() as usize + 2;
                 output.reserve(estimated);
-                let mut filtered: Vec<f32> = Vec::new();
                 let src = if let Some(stages) = lp_in.as_mut() {
-                    filtered.reserve(input.len());
+                    scratch.clear();
+                    scratch.reserve(input.len());
                     for &s in input {
                         let s1 = stages[0].process(s);
                         let y = stages[1].process(s1);
-                        filtered.push(y);
+                        scratch.push(y);
                     }
-                    filtered.as_slice()
+                    scratch.as_slice()
                 } else {
                     input
                 };
@@ -677,6 +680,39 @@ enum AudioCmd {
     Stop,
 }
 
+const STREAM_ERR_LOG_INTERVAL_MS: u64 = 5_000;
+
+fn make_throttled_err_fn(
+    label: &'static str,
+    log_cb: LogCallback,
+) -> impl FnMut(cpal::Error) + Send + 'static {
+    let start = std::time::Instant::now();
+    // 0 means no error logged yet.
+    let last_log_ms = AtomicU64::new(0);
+    let suppressed = AtomicU64::new(0);
+    move |err: cpal::Error| {
+        let now_ms = start.elapsed().as_millis() as u64 + 1;
+        let prev = last_log_ms.load(Ordering::Relaxed);
+        if prev != 0 && now_ms.saturating_sub(prev) < STREAM_ERR_LOG_INTERVAL_MS {
+            suppressed.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        last_log_ms.store(now_ms, Ordering::Relaxed);
+        let dropped = suppressed.swap(0, Ordering::Relaxed);
+        if dropped > 0 {
+            emit_log(
+                &log_cb,
+                format!(
+                    "[-] [AUDIO] {} stream error: {} ({} similar suppressed)",
+                    label, err, dropped
+                ),
+            );
+        } else {
+            emit_log(&log_cb, format!("[-] [AUDIO] {} stream error: {}", label, err));
+        }
+    }
+}
+
 fn spawn_audio_thread(
     codec_rate: u32,
     frame_samples: usize,
@@ -685,10 +721,10 @@ fn spawn_audio_thread(
     rx_pcm: Arc<Mutex<VecDeque<i16>>>,
     muted: Arc<AtomicBool>,
     log_cb: LogCallback,
-) -> Result<std_mpsc::Sender<AudioCmd>> {
+) -> Result<(std_mpsc::Sender<AudioCmd>, std::thread::JoinHandle<()>)> {
     let (cmd_tx, cmd_rx) = std_mpsc::channel::<AudioCmd>();
 
-    std::thread::Builder::new()
+    let handle = std::thread::Builder::new()
         .name("jvoip-cpal-audio".to_string())
         .spawn(move || {
             let host = cpal::default_host();
@@ -774,7 +810,7 @@ fn spawn_audio_thread(
         })
         .context("Failed to spawn audio thread")?;
 
-    Ok(cmd_tx)
+    Ok((cmd_tx, handle))
 }
 
 fn open_input_stream(
@@ -807,10 +843,7 @@ fn open_input_stream(
     let mut mono_buf: Vec<f32> = Vec::with_capacity(4096);
     let mut resampled_buf: Vec<f32> = Vec::with_capacity(2048);
 
-    let err_log = Arc::clone(&log_cb);
-    let err_fn = move |err: cpal::Error| {
-        emit_log(&err_log, format!("[-] [AUDIO] Mic stream error: {}", err));
-    };
+    let err_fn = make_throttled_err_fn("Mic", Arc::clone(&log_cb));
 
     let mut handle_mono = move |mono: &[f32]| {
         if muted.load(Ordering::Relaxed) {
@@ -820,7 +853,8 @@ fn open_input_stream(
         if resampled_buf.is_empty() {
             return;
         }
-        if let Ok(mut q) = tx_pcm.lock() {
+        // Non-blocking try_lock keeps the real-time capture callback from stalling.
+        if let Ok(mut q) = tx_pcm.try_lock() {
             for &s in &resampled_buf {
                 q.push_back(f32_to_i16(s));
             }
@@ -925,21 +959,15 @@ fn open_output_stream(
     let mut last_sample: f32 = 0.0;
     let mut underrun_samples: usize = 0;
 
-    let err_log = Arc::clone(&log_cb);
-    let err_fn = move |err: cpal::Error| {
-        emit_log(
-            &err_log,
-            format!("[-] [AUDIO] Speaker stream error: {}", err),
-        );
-    };
+    let err_fn = make_throttled_err_fn("Speaker", Arc::clone(&log_cb));
 
     let mut next_mono = move |needed_frames: usize, dst: &mut Vec<f32>| {
         dst.clear();
         dst.reserve(needed_frames);
 
-        // Drain newly decoded codec-rate PCM into our device-rate FIFO
+        // Drain newly decoded codec-rate PCM into our device-rate FIFO (non-blocking)
         in_f32.clear();
-        if let Ok(mut q) = rx_pcm.lock() {
+        if let Ok(mut q) = rx_pcm.try_lock() {
             if !playing && q.len() >= prebuffer_samples {
                 playing = true;
                 underrun_samples = 0;
@@ -1041,11 +1069,20 @@ fn open_output_stream(
 pub struct RtpSession {
     config: RtpConfig,
     stop_tx: Option<oneshot::Sender<()>>,
+    tx_done: Option<tokio::task::JoinHandle<()>>,
+    rx_done: Option<tokio::task::JoinHandle<()>>,
     audio_cmd_tx: Option<std_mpsc::Sender<AudioCmd>>,
+    audio_done: Option<std::thread::JoinHandle<()>>,
     muted: Arc<AtomicBool>,
     tx_pkts: Arc<AtomicU64>,
     rx_pkts: Arc<AtomicU64>,
     log_cb: LogCallback,
+}
+
+pub struct RtpStopHandles {
+    pub tx: Option<tokio::task::JoinHandle<()>>,
+    pub rx: Option<tokio::task::JoinHandle<()>>,
+    pub audio: Option<std::thread::JoinHandle<()>>,
 }
 
 impl RtpSession {
@@ -1053,7 +1090,10 @@ impl RtpSession {
         RtpSession {
             config,
             stop_tx: None,
+            tx_done: None,
+            rx_done: None,
             audio_cmd_tx: None,
+            audio_done: None,
             muted: Arc::new(AtomicBool::new(false)),
             tx_pkts: Arc::new(AtomicU64::new(0)),
             rx_pkts: Arc::new(AtomicU64::new(0)),
@@ -1124,7 +1164,7 @@ impl RtpSession {
         )));
 
         self.muted.store(selection.muted, Ordering::Relaxed);
-        let audio_cmd_tx = spawn_audio_thread(
+        let (audio_cmd_tx, audio_done) = spawn_audio_thread(
             codec_rate,
             frame_samples,
             selection,
@@ -1134,6 +1174,7 @@ impl RtpSession {
             Arc::clone(&self.log_cb),
         )?;
         self.audio_cmd_tx = Some(audio_cmd_tx);
+        self.audio_done = Some(audio_done);
 
         // ── TX task: drain mic PCM → encode → send RTP every 20 ms ────
         let tx_sock = Arc::clone(&socket);
@@ -1151,7 +1192,7 @@ impl RtpSession {
             )
         };
 
-        tokio::spawn(async move {
+        let tx_handle = tokio::spawn(async move {
             let mut encoder = CodecEncoder::from_codec(&tx_codec);
             let mut pcm_frame = vec![0i16; frame_samples];
             let mut rtp_payload = vec![0u8; 512];
@@ -1224,6 +1265,7 @@ impl RtpSession {
             let _ = rx_stop_tx.send(());
             log::info!("RTP TX task stopped");
         });
+        self.tx_done = Some(tx_handle);
 
         // ── RX task: recv RTP → decode → push speaker jitter buffer ───
         let rx_sock = Arc::clone(&socket);
@@ -1233,7 +1275,7 @@ impl RtpSession {
         let rx_pkts = Arc::clone(&self.rx_pkts);
         let rx_log = Arc::clone(&self.log_cb);
 
-        tokio::spawn(async move {
+        let rx_handle = tokio::spawn(async move {
             let mut decoder = CodecDecoder::from_codec(&rx_codec);
             let mut buf = vec![0u8; 2048];
             let mut pcm_out = Vec::<i16>::with_capacity(960);
@@ -1331,13 +1373,19 @@ impl RtpSession {
             }
             log::info!("RTP RX task stopped");
         });
+        self.rx_done = Some(rx_handle);
 
         Ok(())
     }
 
-    /// Stop both RTP tasks and close system audio streams.
-    pub fn stop(&mut self) {
-        let had_session = self.stop_tx.is_some() || self.audio_cmd_tx.is_some();
+    /// Take the stop signal + task/thread handles so an async caller can await
+    /// UDP socket and audio device release before starting a replacement session.
+    pub fn begin_stop(&mut self) -> RtpStopHandles {
+        let had_session = self.stop_tx.is_some()
+            || self.audio_cmd_tx.is_some()
+            || self.tx_done.is_some()
+            || self.rx_done.is_some()
+            || self.audio_done.is_some();
         if let Some(tx) = self.stop_tx.take() {
             let _ = tx.send(());
         }
@@ -1352,6 +1400,16 @@ impl RtpSession {
                 format!("[RTP] Stopped (TX={} pkts, RX={} pkts)", tx_count, rx_count),
             );
         }
+        RtpStopHandles {
+            tx: self.tx_done.take(),
+            rx: self.rx_done.take(),
+            audio: self.audio_done.take(),
+        }
+    }
+
+    /// Stop both RTP tasks and close system audio streams.
+    pub fn stop(&mut self) {
+        let _ = self.begin_stop();
     }
 }
 

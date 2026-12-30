@@ -9,7 +9,8 @@
 
 use anyhow::{Context, Result};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, WriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
@@ -22,8 +23,18 @@ use crate::rtp_audio::{AudioCodec, AudioSelection, LogCallback, RtpConfig, RtpSe
 
 type TlsWriter = WriteHalf<TlsStream<TcpStream>>;
 
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 const USER_AGENT: &str = "JUICEJFV-1.3.32";
 const DEFAULT_LOCAL_RTP_PORT: u16 = 52000;
+const SIP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const SIP_TLS_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_SIP_CONTENT_LENGTH: usize = 64 * 1024; // 64 KiB
+const MAX_SIP_BUFFER_BYTES: usize = 128 * 1024; // 128 KiB
+const MAX_REGISTER_AUTH_RETRIES: u32 = 2;
+const DEFAULT_REGISTER_EXPIRES_SECS: u64 = 3600;
 const ALLOW_METHODS: &str =
     "PRACK, INVITE, ACK, BYE, CANCEL, UPDATE, INFO, SUBSCRIBE, NOTIFY, REFER, MESSAGE, OPTIONS";
 const SUPPORTED_TAGS: &str = "replaces, 100rel, timer, norefersub";
@@ -99,7 +110,6 @@ struct CallInfo {
     incoming_invite_from: String,
     incoming_invite_to: String,
     incoming_invite_cseq: String,
-    incoming_invite_cseq_num: u32,
     #[allow(dead_code)]
     incoming_invite_branch: Option<String>,
     incoming_sdp_offer: Option<String>,
@@ -127,34 +137,44 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-fn parse_content_length(header_bytes: &[u8]) -> usize {
+fn parse_content_length(header_bytes: &[u8]) -> Option<usize> {
     let header_str = String::from_utf8_lossy(header_bytes);
     for line in header_str.split("\r\n") {
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
             if key == "content-length" || key == "l" {
-                return v.trim().parse::<usize>().unwrap_or(0);
+                let len = v.trim().parse::<usize>().ok()?;
+                if len > MAX_SIP_CONTENT_LENGTH {
+                    return None;
+                }
+                return Some(len);
             }
         }
     }
-    0
+    Some(0)
 }
 
 /// Extract one complete SIP message from a stream buffer (skips CRLF keepalives).
-fn extract_next_sip_message(buf: &mut Vec<u8>) -> Option<String> {
+/// Returns `Err` if `Content-Length` is invalid or exceeds `MAX_SIP_CONTENT_LENGTH`.
+fn extract_next_sip_message(buf: &mut Vec<u8>) -> Result<Option<String>, &'static str> {
     loop {
         if buf.starts_with(b"\r\n") {
             buf.drain(..2);
             continue;
         }
-        let header_end = find_header_end(buf)?;
-        let content_len = parse_content_length(&buf[..header_end]);
+        let Some(header_end) = find_header_end(buf) else {
+            return Ok(None);
+        };
+        let Some(content_len) = parse_content_length(&buf[..header_end]) else {
+            buf.clear();
+            return Err("Invalid or oversized SIP Content-Length");
+        };
         let total_len = header_end + 4 + content_len;
         if buf.len() < total_len {
-            return None;
+            return Ok(None);
         }
         let msg_bytes: Vec<u8> = buf.drain(..total_len).collect();
-        return Some(String::from_utf8_lossy(&msg_bytes).to_string());
+        return Ok(Some(String::from_utf8_lossy(&msg_bytes).to_string()));
     }
 }
 
@@ -222,7 +242,8 @@ fn extract_uri_from_header(hdr_val: &str) -> String {
 }
 
 fn extract_tag(hdr_val: &str) -> Option<String> {
-    let re = regex_lite::Regex::new(r"(?i);\s*tag=([^;\s>]+)").unwrap();
+    static RE: OnceLock<regex_lite::Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| regex_lite::Regex::new(r"(?i);\s*tag=([^;\s>]+)").expect("valid tag regex"));
     re.captures(hdr_val).map(|c| c[1].to_string())
 }
 
@@ -237,7 +258,8 @@ fn extract_cseq(hdr_val: &str) -> (u32, String) {
 }
 
 fn extract_record_routes_ordered(msg: &SipMessage, reverse: bool) -> Vec<String> {
-    let re = regex_lite::Regex::new(r"<[^>]+>(?:;[^,]+)?").unwrap();
+    static RE: OnceLock<regex_lite::Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| regex_lite::Regex::new(r"<[^>]+>(?:;[^,]+)?").expect("valid route regex"));
     let mut routes = Vec::new();
     for rr in get_all_headers(msg, "record-route") {
         for m in re.find_iter(&rr) {
@@ -255,7 +277,8 @@ fn extract_record_routes(msg: &SipMessage) -> Vec<String> {
 }
 
 fn extract_branch(via_hdr: &str) -> Option<String> {
-    let re = regex_lite::Regex::new(r"(?i);\s*branch=([^;\s,]+)").unwrap();
+    static RE: OnceLock<regex_lite::Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| regex_lite::Regex::new(r"(?i);\s*branch=([^;\s,]+)").expect("valid branch regex"));
     re.captures(via_hdr).map(|c| c[1].to_string())
 }
 
@@ -384,9 +407,11 @@ fn log_parsed_sip_message(msg: &SipMessage) {
 }
 
 fn parse_auth_header(header_val: &str) -> HashMap<String, String> {
+    static RE_QUOTED: OnceLock<regex_lite::Regex> = OnceLock::new();
+    static RE_BARE: OnceLock<regex_lite::Regex> = OnceLock::new();
+    let re_quoted = RE_QUOTED.get_or_init(|| regex_lite::Regex::new(r#"(\w+)="([^"]+)""#).expect("valid quoted auth regex"));
+    let re_bare = RE_BARE.get_or_init(|| regex_lite::Regex::new(r"(\w+)=([^\s,]+)").expect("valid bare auth regex"));
     let mut map = HashMap::new();
-    let re_quoted = regex_lite::Regex::new(r#"(\w+)="([^"]+)""#).unwrap();
-    let re_bare = regex_lite::Regex::new(r"(\w+)=([^\s,]+)").unwrap();
     for cap in re_quoted.captures_iter(header_val) {
         map.insert(cap[1].to_lowercase(), cap[2].to_string());
     }
@@ -637,9 +662,7 @@ async fn start_or_update_rtp(
     audio_selection: &Arc<Mutex<AudioSelection>>,
     event_tx: &mpsc::UnboundedSender<SipEvent>,
 ) {
-    let unchanged = rtp_arc
-        .lock()
-        .unwrap()
+    let unchanged = lock_unpoisoned(rtp_arc)
         .as_ref()
         .is_some_and(|s| s.config() == &cfg);
     if unchanged {
@@ -648,12 +671,12 @@ async fn start_or_update_rtp(
 
     stop_rtp(rtp_arc);
 
-    let selection = audio_selection.lock().unwrap().clone();
+    let selection = lock_unpoisoned(audio_selection).clone();
     let log_cb = make_rtp_log_cb(event_tx);
     let mut session = RtpSession::new(cfg, log_cb);
     match session.start(selection).await {
         Ok(()) => {
-            *rtp_arc.lock().unwrap() = Some(session);
+            *lock_unpoisoned(rtp_arc) = Some(session);
         }
         Err(e) => {
             let err = format!("[-] [RTP] Failed to start media session: {}", e);
@@ -664,7 +687,7 @@ async fn start_or_update_rtp(
 }
 
 fn stop_rtp(rtp_arc: &Arc<Mutex<Option<RtpSession>>>) {
-    if let Some(mut session) = rtp_arc.lock().unwrap().take() {
+    if let Some(mut session) = lock_unpoisoned(rtp_arc).take() {
         session.stop();
     }
 }
@@ -1125,16 +1148,16 @@ impl SipClient {
 
     /// Apply updated mic/speaker selection immediately (even mid-call).
     pub fn update_audio_selection(&self, selection: AudioSelection) {
-        *self.audio_selection.lock().unwrap() = selection.clone();
-        if let Some(ref rtp) = *self.rtp_session.lock().unwrap() {
+        *lock_unpoisoned(&self.audio_selection) = selection.clone();
+        if let Some(ref rtp) = *lock_unpoisoned(&self.rtp_session) {
             rtp.switch_devices(selection);
         }
     }
 
     /// Update microphone mute state immediately without restarting audio streams.
     pub fn set_muted(&self, muted: bool) {
-        self.audio_selection.lock().unwrap().muted = muted;
-        if let Some(ref rtp) = *self.rtp_session.lock().unwrap() {
+        lock_unpoisoned(&self.audio_selection).muted = muted;
+        if let Some(ref rtp) = *lock_unpoisoned(&self.rtp_session) {
             rtp.set_muted(muted);
         }
     }
@@ -1202,8 +1225,9 @@ impl SipClient {
         let proxy_addr = self.proxy_addr();
 
         self.log(format!("[*] Connecting SIPoTLS to {}…", proxy_addr));
-        let tcp = TcpStream::connect(&proxy_addr)
+        let tcp = tokio::time::timeout(SIP_CONNECT_TIMEOUT, TcpStream::connect(&proxy_addr))
             .await
+            .with_context(|| format!("Timed out connecting to {}", proxy_addr))?
             .with_context(|| format!("TCP connect to {}", proxy_addr))?;
         let local_addr = tcp.local_addr().context("Reading local socket address")?;
         self.local_ip = local_addr.ip().to_string();
@@ -1217,9 +1241,9 @@ impl SipClient {
             .context("Building TLS connector")?;
         let tls_connector = tokio_native_tls::TlsConnector::from(native_connector);
 
-        let tls_stream = tls_connector
-            .connect(&proxy_host, tcp)
+        let tls_stream = tokio::time::timeout(SIP_TLS_TIMEOUT, tls_connector.connect(&proxy_host, tcp))
             .await
+            .with_context(|| format!("Timed out during TLS handshake with {}", proxy_addr))?
             .with_context(|| format!("TLS handshake with {}", proxy_addr))?;
 
         self.log(format!(
@@ -1241,7 +1265,7 @@ impl SipClient {
         ));
 
         let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
-        *self.stop_tx.lock().unwrap() = Some(stop_tx);
+        *lock_unpoisoned(&self.stop_tx) = Some(stop_tx);
 
         // Clone everything needed for the listen loop task
         let writer_clone = Arc::clone(&self.writer);
@@ -1259,6 +1283,11 @@ impl SipClient {
         tokio::spawn(async move {
             let mut read_buf = vec![0u8; 8192];
             let mut stream_buf: Vec<u8> = Vec::new();
+            let mut reg_auth_retries: u32 = 0;
+            let mut reg_refresh_secs: u64 = (DEFAULT_REGISTER_EXPIRES_SECS * 4) / 5;
+            let reg_sleep = tokio::time::sleep(Duration::from_secs(reg_refresh_secs));
+            tokio::pin!(reg_sleep);
+
             loop {
                 tokio::select! {
                     stop_result = &mut stop_rx => {
@@ -1267,6 +1296,49 @@ impl SipClient {
                             Err(_) => log::info!("SIP listen loop stopping (client dropped)"),
                         }
                         break;
+                    }
+                    _ = &mut reg_sleep => {
+                        cseq += 1;
+                        reg_auth_retries = 0;
+                        let proxy_host = resolve_proxy_host(&cfg);
+                        let public_uri = cfg.public_sip_uri();
+                        let contact = format_register_contact(&cfg, &local_ip, local_sip_port);
+                        let req = format!(
+                            "REGISTER sip:{proxy}:{pport};transport=tls SIP/2.0\r\n\
+                             Via: SIP/2.0/TLS {lip}:{lport};branch={branch};rport\r\n\
+                             {route}\
+                             From: <{public_uri}>;tag={tag}\r\n\
+                             To: <{public_uri}>\r\n\
+                             Call-ID: {cid}\r\n\
+                             CSeq: {cseq} REGISTER\r\n\
+                             Contact: {contact}\r\n\
+                             Max-Forwards: 70\r\n\
+                             User-Agent: {ua}\r\n\
+                             Expires: {exp}\r\n\
+                             Content-Length: 0\r\n\r\n",
+                            proxy = proxy_host,
+                            pport = cfg.proxy_port,
+                            lip = local_ip,
+                            lport = local_sip_port,
+                            branch = new_branch(),
+                            route = default_route_header(proxy_host, cfg.proxy_port),
+                            public_uri = public_uri,
+                            tag = tag,
+                            cid = call_id,
+                            cseq = cseq,
+                            contact = contact,
+                            ua = USER_AGENT,
+                            exp = DEFAULT_REGISTER_EXPIRES_SECS,
+                        );
+                        if let Err(e) = send_sip(&writer_clone, &req).await {
+                            log::error!("SIP re-REGISTER failed: {}", e);
+                            stop_rtp(&rtp_arc);
+                            let _ = event_tx.send(SipEvent::Error(format!("SIP re-REGISTER failed: {}", e)));
+                            let _ = event_tx.send(SipEvent::StateChanged(SipState::Offline));
+                            break;
+                        }
+                        let _ = event_tx.send(SipEvent::Log("[*] Refreshed SIP REGISTER".to_string()));
+                        reg_sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(reg_refresh_secs));
                     }
                     result = reader.read(&mut read_buf) => {
                         match result {
@@ -1278,29 +1350,54 @@ impl SipClient {
                                 break;
                             }
                             Ok(len) => {
+                                if stream_buf.len().saturating_add(len) > MAX_SIP_BUFFER_BYTES {
+                                    log::error!("SIP stream buffer exceeded {} bytes", MAX_SIP_BUFFER_BYTES);
+                                    stop_rtp(&rtp_arc);
+                                    let _ = event_tx.send(SipEvent::Error("SIP receive buffer overflow".to_string()));
+                                    let _ = event_tx.send(SipEvent::StateChanged(SipState::Offline));
+                                    break;
+                                }
                                 stream_buf.extend_from_slice(&read_buf[..len]);
-                                while let Some(raw) = extract_next_sip_message(&mut stream_buf) {
-                                    log::info!(
-                                        "[SIP <<< RECV {} bytes]\n{}",
-                                        raw.len(),
-                                        raw.trim_end_matches(|c| c == '\r' || c == '\n')
-                                    );
-                                    let msg = parse_sip_message(&raw);
-                                    log_parsed_sip_message(&msg);
-                                    handle_sip_message(
-                                        msg,
-                                        &writer_clone,
-                                        &cfg,
-                                        &local_ip,
-                                        local_sip_port,
-                                        &mut cseq,
-                                        &tag,
-                                        &call_id,
-                                        &call_arc,
-                                        &rtp_arc,
-                                        &audio_sel_arc,
-                                        &event_tx,
-                                    ).await;
+                                loop {
+                                    match extract_next_sip_message(&mut stream_buf) {
+                                        Ok(Some(raw)) => {
+                                            log::info!(
+                                                "[SIP <<< RECV {} bytes]\n{}",
+                                                raw.len(),
+                                                raw.trim_end_matches(|c| c == '\r' || c == '\n')
+                                            );
+                                            let msg = parse_sip_message(&raw);
+                                            log_parsed_sip_message(&msg);
+                                            let updated_expires = handle_sip_message(
+                                                msg,
+                                                &writer_clone,
+                                                &cfg,
+                                                &local_ip,
+                                                local_sip_port,
+                                                &mut cseq,
+                                                &mut reg_auth_retries,
+                                                &tag,
+                                                &call_id,
+                                                &call_arc,
+                                                &rtp_arc,
+                                                &audio_sel_arc,
+                                                &event_tx,
+                                            ).await;
+                                            if let Some(exp_secs) = updated_expires {
+                                                reg_refresh_secs = ((exp_secs * 4) / 5).max(60);
+                                                reg_sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(reg_refresh_secs));
+                                            }
+                                        }
+                                        Ok(None) => break,
+                                        Err(e) => {
+                                            log::error!("SIP framing error: {}", e);
+                                            stop_rtp(&rtp_arc);
+                                            let _ = event_tx.send(SipEvent::Error(e.to_string()));
+                                            let _ = event_tx.send(SipEvent::StateChanged(SipState::Offline));
+                                            *writer_clone.lock().await = None;
+                                            return;
+                                        }
+                                    }
                                 }
                             }
                             Err(e) => {
@@ -1325,6 +1422,12 @@ impl SipClient {
         let dest = format_destination_number(destination);
         if dest.is_empty() {
             anyhow::bail!("Invalid destination number: '{}'", destination);
+        }
+        {
+            let guard = lock_unpoisoned(&self.current_call);
+            if guard.is_some() {
+                anyhow::bail!("Another call is already active");
+            }
         }
         let req_uri = build_destination_sip_uri(&dest, &self.cfg.realm);
         let local_uri = self.cfg.public_sip_uri();
@@ -1352,7 +1455,6 @@ impl SipClient {
             incoming_invite_from: String::new(),
             incoming_invite_to: String::new(),
             incoming_invite_cseq: String::new(),
-            incoming_invite_cseq_num: 0,
             incoming_invite_branch: None,
             incoming_sdp_offer: None,
             incoming_require_100rel: false,
@@ -1363,9 +1465,9 @@ impl SipClient {
         };
 
         let req = build_invite_msg(&call, &self.cfg, &self.local_ip, self.local_sip_port, None);
-        *self.current_call.lock().unwrap() = Some(call);
+        *lock_unpoisoned(&self.current_call) = Some(call);
         if let Err(e) = send_sip(&self.writer, &req).await {
-            *self.current_call.lock().unwrap() = None;
+            *lock_unpoisoned(&self.current_call) = None;
             return Err(e);
         }
         self.log(format!("[>] INVITE sent for {} ({})", dest, req_uri));
@@ -1375,7 +1477,7 @@ impl SipClient {
     /// Answer an incoming ringing call with `200 OK` and an SDP answer (or offer if offerless).
     pub async fn answer(&self) -> Result<()> {
         let (ok_msg, rtp_cfg) = {
-            let mut guard = self.current_call.lock().unwrap();
+            let mut guard = lock_unpoisoned(&self.current_call);
             let Some(ref mut call) = *guard else {
                 anyhow::bail!("No incoming call to answer");
             };
@@ -1416,7 +1518,7 @@ impl SipClient {
         };
 
         if let Err(e) = send_sip(&self.writer, &ok_msg).await {
-            *self.current_call.lock().unwrap() = None;
+            *lock_unpoisoned(&self.current_call) = None;
             stop_rtp(&self.rtp_session);
             self.emit(SipEvent::StateChanged(SipState::Online));
             return Err(e);
@@ -1435,7 +1537,7 @@ impl SipClient {
     /// Reject an incoming ringing call with `603 Decline`.
     pub async fn reject(&self) -> Result<()> {
         let decline_msg = {
-            let mut guard = self.current_call.lock().unwrap();
+            let mut guard = lock_unpoisoned(&self.current_call);
             let Some(call) = guard.as_ref() else {
                 return Ok(());
             };
@@ -1451,10 +1553,11 @@ impl SipClient {
 
         stop_rtp(&self.rtp_session);
 
-        send_sip(&self.writer, &decline_msg).await?;
-        self.log("[*] Incoming call rejected (603 Decline sent)");
+        let res = send_sip(&self.writer, &decline_msg).await;
         self.emit(SipEvent::StateChanged(SipState::Online));
         self.emit(SipEvent::CallEnded);
+        res?;
+        self.log("[*] Incoming call rejected (603 Decline sent)");
         Ok(())
     }
 
@@ -1464,7 +1567,7 @@ impl SipClient {
     /// - IncomingRinging: sends 603 Decline.
     pub async fn hangup(&self) -> Result<()> {
         let action = {
-            let mut guard = self.current_call.lock().unwrap();
+            let mut guard = lock_unpoisoned(&self.current_call);
             let Some(ref mut call) = *guard else {
                 return Ok(());
             };
@@ -1489,8 +1592,15 @@ impl SipClient {
             }
         };
 
+        stop_rtp(&self.rtp_session);
+
         if let Some((kind, raw, ended_locally)) = action {
-            send_sip(&self.writer, &raw).await?;
+            if let Err(e) = send_sip(&self.writer, &raw).await {
+                *lock_unpoisoned(&self.current_call) = None;
+                self.emit(SipEvent::StateChanged(SipState::Online));
+                self.emit(SipEvent::CallEnded);
+                return Err(e);
+            }
             self.log(format!("[*] {} sent", kind));
             if ended_locally {
                 self.emit(SipEvent::StateChanged(SipState::Online));
@@ -1498,7 +1608,6 @@ impl SipClient {
             }
         }
 
-        stop_rtp(&self.rtp_session);
         Ok(())
     }
 
@@ -1513,7 +1622,7 @@ impl SipClient {
     }
 
     fn stop_internal(&self, emit_offline: bool) {
-        if let Some(tx) = self.stop_tx.lock().unwrap().take() {
+        if let Some(tx) = lock_unpoisoned(&self.stop_tx).take() {
             let _ = tx.send(());
         }
         stop_rtp(&self.rtp_session);
@@ -1536,13 +1645,14 @@ async fn handle_sip_message(
     local_ip: &str,
     local_sip_port: u16,
     cseq: &mut u32,
+    reg_auth_retries: &mut u32,
     tag: &str,
     call_id: &str,
     call_arc: &Arc<Mutex<Option<CallInfo>>>,
     rtp_arc: &Arc<Mutex<Option<RtpSession>>>,
     audio_selection: &Arc<Mutex<AudioSelection>>,
     event_tx: &mpsc::UnboundedSender<SipEvent>,
-) {
+) -> Option<u64> {
     let log = |msg: &str| {
         log::info!("{}", msg);
         let _ = event_tx.send(SipEvent::Log(msg.to_string()));
@@ -1562,7 +1672,14 @@ async fn handle_sip_message(
             match cseq_meth.as_str() {
                 "REGISTER" => match code {
                     401 => {
+                        if *reg_auth_retries >= MAX_REGISTER_AUTH_RETRIES {
+                            log("[-] REGISTER 401 auth failed repeatedly — stopping retries.");
+                            emit(SipEvent::StateChanged(SipState::Offline));
+                            emit(SipEvent::Error("401 Unauthorized (check credentials)".to_string()));
+                            return None;
+                        }
                         if let Some(www_auth) = msg.headers.get("www-authenticate").cloned() {
+                            *reg_auth_retries += 1;
                             log(&format!("[*] 401 challenge: {}", www_auth));
                             log("[*] 401 — sending authenticated REGISTER…");
                             let auth_params = parse_auth_header(&www_auth);
@@ -1615,8 +1732,16 @@ async fn handle_sip_message(
                         }
                     }
                     200 => {
+                        *reg_auth_retries = 0;
+                        let expires = msg
+                            .headers
+                            .get("expires")
+                            .and_then(|s| s.trim().parse::<u64>().ok())
+                            .filter(|&v| v > 0)
+                            .unwrap_or(DEFAULT_REGISTER_EXPIRES_SECS);
                         log("[+] SIP Registered! Landline is online.");
                         emit(SipEvent::StateChanged(SipState::Online));
+                        return Some(expires);
                     }
                     c if c >= 300 => {
                         let detail = format_error_detail(&msg);
@@ -1643,7 +1768,7 @@ async fn handle_sip_message(
                     180 | 183 => {
                         log(&format!("[~] {} {}", code, msg.status_text));
                         let (prack_opt, early_rtp) = {
-                            let mut call_guard = call_arc.lock().unwrap();
+                            let mut call_guard = lock_unpoisoned(call_arc);
                             if let Some(ref mut call) = *call_guard {
                                 if call.call_id != resp_call_id {
                                     (None, None)
@@ -1707,7 +1832,7 @@ async fn handle_sip_message(
                     200 => {
                         log("[+] Call connected (200 OK)!");
                         let outcome = {
-                            let mut call_guard = call_arc.lock().unwrap();
+                            let mut call_guard = lock_unpoisoned(call_arc);
                             if let Some(ref mut call) = *call_guard {
                                 if call.call_id != resp_call_id {
                                     None
@@ -1745,7 +1870,11 @@ async fn handle_sip_message(
                                 // CANCEL raced with 200 OK — terminate confirmed dialog with BYE
                                 log("[*] 200 OK raced with hangup — sending BYE");
                                 stop_rtp(rtp_arc);
-                                let _ = send_sip(writer, &bye).await;
+                                if send_sip(writer, &bye).await.is_err() {
+                                    *lock_unpoisoned(call_arc) = None;
+                                    emit(SipEvent::StateChanged(SipState::Online));
+                                    emit(SipEvent::CallEnded);
+                                }
                             } else {
                                 if let Some(rtp_cfg) = neg_rtp {
                                     start_or_update_rtp(
@@ -1773,7 +1902,7 @@ async fn handle_sip_message(
                         let to_hdr_raw = msg.headers.get("to").cloned();
 
                         let retry = {
-                            let mut call_guard = call_arc.lock().unwrap();
+                            let mut call_guard = lock_unpoisoned(call_arc);
                             if let Some(ref mut call) = *call_guard {
                                 if call.call_id != resp_call_id {
                                     None
@@ -1838,9 +1967,13 @@ async fn handle_sip_message(
                                 log(&format!("[*] {} — sending authenticated INVITE…", code));
                                 if let Err(e) = send_sip(writer, &inv).await {
                                     log(&format!("[-] Failed to send auth INVITE: {}", e));
+                                    *lock_unpoisoned(call_arc) = None;
+                                    stop_rtp(rtp_arc);
+                                    emit(SipEvent::StateChanged(SipState::Online));
+                                    emit(SipEvent::Error(format!("Auth INVITE failed: {}", e)));
                                 }
                             } else {
-                                *call_arc.lock().unwrap() = None;
+                                *lock_unpoisoned(call_arc) = None;
                                 emit(SipEvent::StateChanged(SipState::Online));
                                 emit(SipEvent::Error(format!("{} {}", code, msg.status_text)));
                             }
@@ -1849,7 +1982,7 @@ async fn handle_sip_message(
                     c if c >= 300 => {
                         let to_hdr_raw = msg.headers.get("to").cloned();
                         let ack_opt = {
-                            let guard = call_arc.lock().unwrap();
+                            let guard = lock_unpoisoned(call_arc);
                             guard.as_ref().and_then(|call| {
                                 if call.call_id != resp_call_id {
                                     return None;
@@ -1870,7 +2003,7 @@ async fn handle_sip_message(
                             let _ = send_sip(writer, &ack).await;
                         }
                         let matched_call = {
-                            let mut guard = call_arc.lock().unwrap();
+                            let mut guard = lock_unpoisoned(call_arc);
                             if guard.as_ref().is_some_and(|c| c.call_id == resp_call_id) {
                                 *guard = None;
                                 true
@@ -1879,7 +2012,7 @@ async fn handle_sip_message(
                             }
                         };
                         if !matched_call {
-                            return;
+                            return None;
                         }
                         stop_rtp(rtp_arc);
 
@@ -1907,7 +2040,7 @@ async fn handle_sip_message(
                 "BYE" => {
                     log(&format!("[*] BYE response: {} {}", code, msg.status_text));
                     let matched_call = {
-                        let mut guard = call_arc.lock().unwrap();
+                        let mut guard = lock_unpoisoned(call_arc);
                         if guard.as_ref().is_some_and(|c| c.call_id == resp_call_id) {
                             *guard = None;
                             true
@@ -1926,7 +2059,7 @@ async fn handle_sip_message(
                     log(&format!("[*] CANCEL response: {} {}", code, msg.status_text));
                     if code >= 400 {
                         let matched_call = {
-                            let mut guard = call_arc.lock().unwrap();
+                            let mut guard = lock_unpoisoned(call_arc);
                             if guard.as_ref().is_some_and(|c| c.call_id == resp_call_id) {
                                 *guard = None;
                                 true
@@ -1954,7 +2087,7 @@ async fn handle_sip_message(
             Some("UPDATE") => {
                 let req_call_id = msg.headers.get("call-id").map(String::as_str).unwrap_or("");
                 let (local_tag, sdp_answer, rtp_to_start, mismatch) = {
-                    let mut guard = call_arc.lock().unwrap();
+                    let mut guard = lock_unpoisoned(call_arc);
                     match guard.as_mut() {
                         Some(call) if call.call_id == req_call_id => {
                             if let Some(contact_hdr) = msg.headers.get("contact") {
@@ -2001,7 +2134,7 @@ async fn handle_sip_message(
                     ));
                     let resp = build_response_status(&msg, 481, "Call/Transaction Does Not Exist", None);
                     let _ = send_sip(writer, &resp).await;
-                    return;
+                    return None;
                 }
                 let contact = format_invite_contact(cfg, local_ip, local_sip_port);
                 if let Some(ref ans) = sdp_answer {
@@ -2029,7 +2162,7 @@ async fn handle_sip_message(
             Some("BYE") => {
                 let req_call_id = msg.headers.get("call-id").map(String::as_str).unwrap_or("");
                 let matched = {
-                    let mut guard = call_arc.lock().unwrap();
+                    let mut guard = lock_unpoisoned(call_arc);
                     match guard.as_ref() {
                         Some(call) if call.call_id == req_call_id => {
                             let local_tag = call.from_tag.clone();
@@ -2071,7 +2204,7 @@ async fn handle_sip_message(
                     Unknown,
                 }
                 let action = {
-                    let mut guard = call_arc.lock().unwrap();
+                    let mut guard = lock_unpoisoned(call_arc);
                     match guard.as_ref() {
                         Some(call)
                             if call.call_id == req_call_id
@@ -2133,7 +2266,7 @@ async fn handle_sip_message(
             Some("ACK") => {
                 let req_call_id = msg.headers.get("call-id").map(String::as_str).unwrap_or("");
                 let (confirmed, ack_rtp) = {
-                    let mut guard = call_arc.lock().unwrap();
+                    let mut guard = lock_unpoisoned(call_arc);
                     match guard.as_mut() {
                         Some(c)
                             if c.call_id == req_call_id
@@ -2172,7 +2305,7 @@ async fn handle_sip_message(
             Some("PRACK") => {
                 let req_call_id = msg.headers.get("call-id").map(String::as_str).unwrap_or("");
                 let local_tag = {
-                    let mut guard = call_arc.lock().unwrap();
+                    let mut guard = lock_unpoisoned(call_arc);
                     match guard.as_mut() {
                         Some(call) if call.call_id == req_call_id => {
                             if !msg.body.trim().is_empty()
@@ -2219,7 +2352,7 @@ async fn handle_sip_message(
                 }
 
                 let action = {
-                    let mut guard = call_arc.lock().unwrap();
+                    let mut guard = lock_unpoisoned(call_arc);
                     match guard.as_mut() {
                         Some(call) if call.call_id == call_id_hdr => {
                             if !has_to_tag && call.state == CallDialogState::IncomingRinging {
@@ -2324,7 +2457,6 @@ async fn handle_sip_message(
                                 incoming_invite_from: from_hdr.clone(),
                                 incoming_invite_to: ensure_to_tag(&to_hdr, &local_tag),
                                 incoming_invite_cseq: cseq_hdr.clone(),
-                                incoming_invite_cseq_num: cseq_num,
                                 incoming_invite_branch: branch,
                                 incoming_sdp_offer: if msg.body.trim().is_empty() {
                                     None
@@ -2432,6 +2564,7 @@ async fn handle_sip_message(
             _ => {}
         },
     }
+    None
 }
 
 // ─── Outgoing message builders ───────────────────────────────────────────────
@@ -3000,7 +3133,6 @@ mod tests {
             incoming_invite_from: "<sip:09000012345@mu.wln.ims.jio.com>;tag=remotetag".to_string(),
             incoming_invite_to: "<sip:+912200001111@mu.wln.ims.jio.com>;tag=localtag".to_string(),
             incoming_invite_cseq: "1 INVITE".to_string(),
-            incoming_invite_cseq_num: 1,
             incoming_invite_branch: Some("z9hG4bKinv1".to_string()),
             incoming_sdp_offer: None,
             incoming_require_100rel: true,

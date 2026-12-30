@@ -153,15 +153,15 @@ pub fn list_audio_devices() -> AudioDeviceList {
 
     if let Ok(devs) = host.input_devices() {
         for dev in devs {
-            if let Ok(name) = dev.name() {
-                push_unique_name(&mut result.inputs, name);
+            if let Ok(desc) = dev.description() {
+                push_unique_name(&mut result.inputs, desc.name().to_string());
             }
         }
     }
     if let Ok(devs) = host.output_devices() {
         for dev in devs {
-            if let Ok(name) = dev.name() {
-                push_unique_name(&mut result.outputs, name);
+            if let Ok(desc) = dev.description() {
+                push_unique_name(&mut result.outputs, desc.name().to_string());
             }
         }
     }
@@ -178,7 +178,8 @@ fn resolve_input_device(
             let mut partial: Option<(Device, String)> = None;
             let target_lower = target.to_ascii_lowercase();
             for dev in devs {
-                if let Ok(name) = dev.name() {
+                if let Ok(desc) = dev.description() {
+                    let name = desc.name().to_string();
                     if name == target {
                         return Some((dev, name));
                     }
@@ -201,7 +202,8 @@ fn resolve_input_device(
     }
     let dev = host.default_input_device()?;
     let name = dev
-        .name()
+        .description()
+        .map(|d| d.name().to_string())
         .unwrap_or_else(|_| DEFAULT_DEVICE_LABEL.to_string());
     Some((dev, name))
 }
@@ -216,7 +218,8 @@ fn resolve_output_device(
             let mut partial: Option<(Device, String)> = None;
             let target_lower = target.to_ascii_lowercase();
             for dev in devs {
-                if let Ok(name) = dev.name() {
+                if let Ok(desc) = dev.description() {
+                    let name = desc.name().to_string();
                     if name == target {
                         return Some((dev, name));
                     }
@@ -239,7 +242,8 @@ fn resolve_output_device(
     }
     let dev = host.default_output_device()?;
     let name = dev
-        .name()
+        .description()
+        .map(|d| d.name().to_string())
         .unwrap_or_else(|_| DEFAULT_DEVICE_LABEL.to_string());
     Some((dev, name))
 }
@@ -788,7 +792,7 @@ fn open_input_stream(
         .with_context(|| format!("Reading default input config for '{}'", name))?;
     let sample_format = supported.sample_format();
     let config: StreamConfig = supported.into();
-    let dev_rate = config.sample_rate.0;
+    let dev_rate = config.sample_rate;
     if dev_rate == 0 {
         anyhow::bail!("Audio device '{}' reported invalid sample rate 0 Hz", name);
     }
@@ -804,7 +808,7 @@ fn open_input_stream(
     let mut resampled_buf: Vec<f32> = Vec::with_capacity(2048);
 
     let err_log = Arc::clone(&log_cb);
-    let err_fn = move |err: cpal::StreamError| {
+    let err_fn = move |err: cpal::Error| {
         emit_log(&err_log, format!("[-] [AUDIO] Mic stream error: {}", err));
     };
 
@@ -828,7 +832,7 @@ fn open_input_stream(
 
     let stream = match sample_format {
         SampleFormat::F32 => device.build_input_stream(
-            &config,
+            config,
             move |data: &[f32], _| {
                 downmix_to_mono(data, channels, &mut mono_buf, |s| s);
                 handle_mono(&mono_buf);
@@ -837,7 +841,7 @@ fn open_input_stream(
             None,
         )?,
         SampleFormat::I16 => device.build_input_stream(
-            &config,
+            config,
             move |data: &[i16], _| {
                 downmix_to_mono(data, channels, &mut mono_buf, i16_to_f32);
                 handle_mono(&mono_buf);
@@ -846,7 +850,7 @@ fn open_input_stream(
             None,
         )?,
         SampleFormat::U16 => device.build_input_stream(
-            &config,
+            config,
             move |data: &[u16], _| {
                 downmix_to_mono(data, channels, &mut mono_buf, |s| {
                     (s as f32 - 32768.0) / 32768.0
@@ -898,7 +902,7 @@ fn open_output_stream(
         .with_context(|| format!("Reading default output config for '{}'", name))?;
     let sample_format = supported.sample_format();
     let config: StreamConfig = supported.into();
-    let dev_rate = config.sample_rate.0;
+    let dev_rate = config.sample_rate;
     if dev_rate == 0 {
         anyhow::bail!("Audio device '{}' reported invalid sample rate 0 Hz", name);
     }
@@ -922,7 +926,7 @@ fn open_output_stream(
     let mut underrun_samples: usize = 0;
 
     let err_log = Arc::clone(&log_cb);
-    let err_fn = move |err: cpal::StreamError| {
+    let err_fn = move |err: cpal::Error| {
         emit_log(
             &err_log,
             format!("[-] [AUDIO] Speaker stream error: {}", err),
@@ -990,7 +994,7 @@ fn open_output_stream(
     let mut mono_out: Vec<f32> = Vec::with_capacity(4096);
     let stream = match sample_format {
         SampleFormat::F32 => device.build_output_stream(
-            &config,
+            config,
             move |data: &mut [f32], _| {
                 let frames = data.len() / channels;
                 next_mono(frames, &mut mono_out);
@@ -1002,7 +1006,7 @@ fn open_output_stream(
             None,
         )?,
         SampleFormat::I16 => device.build_output_stream(
-            &config,
+            config,
             move |data: &mut [i16], _| {
                 let frames = data.len() / channels;
                 next_mono(frames, &mut mono_out);
@@ -1014,7 +1018,7 @@ fn open_output_stream(
             None,
         )?,
         SampleFormat::U16 => device.build_output_stream(
-            &config,
+            config,
             move |data: &mut [u16], _| {
                 let frames = data.len() / channels;
                 next_mono(frames, &mut mono_out);
@@ -1139,11 +1143,11 @@ impl RtpSession {
         let tx_pkts = Arc::clone(&self.tx_pkts);
         let tx_log = Arc::clone(&self.log_cb);
         let (ssrc, mut seq, mut ts) = {
-            let mut rng = rand::thread_rng();
+            let mut rng = rand::rng();
             (
-                rng.gen_range(100_000..999_999_999),
-                rng.gen_range(1_000..50_000),
-                rng.gen_range(10_000..500_000),
+                rng.random_range(100_000..999_999_999),
+                rng.random_range(1_000..50_000),
+                rng.random_range(10_000..500_000),
             )
         };
 

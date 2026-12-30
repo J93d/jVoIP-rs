@@ -24,7 +24,7 @@ use aes_gcm::{Aes256Gcm, Nonce};
 use anyhow::{anyhow, bail, Context, Result};
 use argon2::{Algorithm, Argon2, Params, Version};
 use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::TryRngCore;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -200,10 +200,14 @@ pub fn save_encrypted(
     }
 
     let mut dek = Zeroizing::new([0u8; DEK_LEN]);
-    OsRng.fill_bytes(&mut *dek);
+    OsRng
+        .try_fill_bytes(&mut *dek)
+        .map_err(|e| anyhow!("OS RNG failed: {}", e))?;
 
     let mut data_nonce = [0u8; NONCE_LEN];
-    OsRng.fill_bytes(&mut data_nonce);
+    OsRng
+        .try_fill_bytes(&mut data_nonce)
+        .map_err(|e| anyhow!("OS RNG failed: {}", e))?;
 
     let plaintext = Zeroizing::new(serde_json::to_vec(contacts)?);
     let data_aad = data_aad(mode);
@@ -246,13 +250,17 @@ pub fn save_encrypted(
                 })?;
 
             let mut salt = [0u8; SALT_LEN];
-            OsRng.fill_bytes(&mut salt);
+            OsRng
+                .try_fill_bytes(&mut salt)
+                .map_err(|e| anyhow!("OS RNG failed: {}", e))?;
             let salt_hex = hex::encode(salt);
 
             let kek = derive_kek(pw, &salt, ARGON2_M_COST_KIB, ARGON2_T_COST, ARGON2_P_COST)?;
 
             let mut wrap_nonce = [0u8; NONCE_LEN];
-            OsRng.fill_bytes(&mut wrap_nonce);
+            OsRng
+                .try_fill_bytes(&mut wrap_nonce)
+                .map_err(|e| anyhow!("OS RNG failed: {}", e))?;
 
             let wrap_aad = wrap_aad(ARGON2_M_COST_KIB, ARGON2_T_COST, ARGON2_P_COST, &salt_hex);
             let wrap_cipher =

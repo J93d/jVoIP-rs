@@ -522,9 +522,7 @@ pub fn parse_wap_provisioning_entries(xml: &str) -> Result<Vec<WapParam>> {
 
     let extract_attr = |e: &quick_xml::events::BytesStart<'_>, target: &str| -> Option<String> {
         for attr in e.attributes().flatten() {
-            let key = std::str::from_utf8(attr.key.local_name().as_ref())
-                .unwrap_or("")
-                .to_ascii_lowercase();
+            let key = attr.key.local_name().as_ref().to_ascii_lowercase();
             if key == target {
                 return Some(
                     attr.normalized_value(XmlVersion::Implicit1_0)
@@ -540,10 +538,10 @@ pub fn parse_wap_provisioning_entries(xml: &str) -> Result<Vec<WapParam>> {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(ref e)) => {
                 let local = e.local_name();
-                if local.as_ref().eq_ignore_ascii_case(b"characteristic") {
+                if local.as_ref().eq_ignore_ascii_case("characteristic") {
                     let section = extract_attr(e, "type").unwrap_or_else(|| "?".to_string());
                     section_stack.push(section);
-                } else if local.as_ref().eq_ignore_ascii_case(b"parm") {
+                } else if local.as_ref().eq_ignore_ascii_case("parm") {
                     if let (Some(name), Some(value)) =
                         (extract_attr(e, "name"), extract_attr(e, "value"))
                     {
@@ -557,7 +555,7 @@ pub fn parse_wap_provisioning_entries(xml: &str) -> Result<Vec<WapParam>> {
             }
             Ok(Event::Empty(ref e)) => {
                 let local = e.local_name();
-                if local.as_ref().eq_ignore_ascii_case(b"parm") {
+                if local.as_ref().eq_ignore_ascii_case("parm") {
                     if let (Some(name), Some(value)) =
                         (extract_attr(e, "name"), extract_attr(e, "value"))
                     {
@@ -572,7 +570,7 @@ pub fn parse_wap_provisioning_entries(xml: &str) -> Result<Vec<WapParam>> {
             Ok(Event::End(ref e)) => {
                 if e.local_name()
                     .as_ref()
-                    .eq_ignore_ascii_case(b"characteristic")
+                    .eq_ignore_ascii_case("characteristic")
                 {
                     section_stack.pop();
                 }
